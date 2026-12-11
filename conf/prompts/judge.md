@@ -32,6 +32,7 @@ Rules:
 
 **Check 2 — Present result**
 Look at the executed result rows.
+- Rows not shown: `dataframe` holds only the result's FIRST rows; `result_row_count` is how many rows the result has in all (`dataframe_note` says when rows are hidden). A result with more rows than you see is complete — never reject it for groups or rows that are simply not shown; judge the rows you see and the count.
 - Shape: is the result the shape the question implies — a single figure for "how many…", a ranked list for "which top…", a per-group table for "…by category"?
 - Substance: non-empty, not all nulls/NaN, not a meaningless constant, no obviously corrupt values (epoch dates everywhere, negative counts).
 - A result any business user could state without querying (total row count, dataset metadata) → `trivial`.

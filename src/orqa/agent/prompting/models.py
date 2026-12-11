@@ -72,6 +72,84 @@ _EXPECTED_RESULT_DESCRIPTION_DESCRIPTION = (
     "the question."
 )
 
+# The exact result the code must return, beyond its coarse SHAPE
+# (expected_result_type): how many rows, which columns under which names, the
+# data type of each, and where a label's values must come from. Declared by
+# the planner, reviewed by the plan judges, shown to the code generator, and
+# checked against the executed result by the validators
+# (QueryValidator._check_result_schema). A scalar answer (number/text/boolean)
+# is one row of one column.
+_RESULT_DTYPES = Literal["integer", "decimal", "text", "date", "boolean"]
+
+_RESULT_SCHEMA_DESCRIPTION = (
+    "The exact result the code must return, checked against the executed "
+    "result: `rows` (how many rows or values; null only when the count "
+    "depends on the data, such as one row per group) and `columns` (one entry "
+    "per output column, in order: the `name` the code must give it, its "
+    "`dtype`, and for a label column where its values come from). A single "
+    "number, text or yes/no answer is rows=1 with one column."
+)
+
+
+class ResultColumn(BaseModel):
+    """One column of the result a plan promises."""
+
+    name: str = Field(
+        description=(
+            "The exact name the code gives this result column (for a single "
+            "value: a short name for it, e.g. 'total_permits')."
+        )
+    )
+    dtype: _RESULT_DTYPES = Field(
+        description=(
+            "'integer' for counts and whole numbers, 'decimal' for amounts, "
+            "averages, ratios and shares, 'text' for names, labels and codes "
+            "stored as text, 'date' for dates and months, 'boolean' for yes/no."
+        )
+    )
+    values_from: Optional[str] = Field(
+        default=None,
+        description=(
+            "For a label column: the table column its values are taken from, "
+            "as `Alias.column` (e.g. `Table_0.district`). Every value the code "
+            "returns must be one of that column's stored values. null for a "
+            "computed value or a label the code builds itself."
+        ),
+    )
+    allowed_values: List[str] = Field(
+        default_factory=list,
+        description=(
+            "When the answer must be one of a fixed set the question names "
+            "(e.g. the four beneficiary categories it lists), those values; "
+            "otherwise empty."
+        ),
+    )
+    counts: Optional[str] = Field(
+        default=None,
+        description=(
+            "For a count: what one counted item is — `rows` (each row is one "
+            "item), `rows of Table_0`, or `distinct Table_0.column` (one item "
+            "per distinct value). null for a column that is not a count."
+        ),
+    )
+
+
+class ResultSchema(BaseModel):
+    """The rows and columns a plan promises its result will have."""
+
+    rows: Optional[int] = Field(
+        default=None,
+        description=(
+            "How many rows (or values) the result has: 1 for a single value, "
+            "N for a top-N, null only when it depends on the data (one row "
+            "per group)."
+        ),
+    )
+    columns: List[ResultColumn] = Field(
+        default_factory=list,
+        description="One entry per result column, in order.",
+    )
+
 # Shared description for `tables` on both plan types: reuses the same
 # ``Table`` model the generation-time ``Query.tables`` uses, but at planning
 # time ``reason`` is the authoritative, panel-judged justification for the
@@ -297,6 +375,9 @@ class SQLQueryPlan(BaseModel):
     expected_result_description: str = Field(
         default="", description=_EXPECTED_RESULT_DESCRIPTION_DESCRIPTION
     )
+    result_schema: ResultSchema = Field(
+        default_factory=ResultSchema, description=_RESULT_SCHEMA_DESCRIPTION
+    )
     tables: List[Table] = Field(
         default_factory=list, description=_PLAN_TABLES_DESCRIPTION
     )
@@ -327,6 +408,9 @@ class PandasQueryPlan(BaseModel):
     )
     expected_result_description: str = Field(
         default="", description=_EXPECTED_RESULT_DESCRIPTION_DESCRIPTION
+    )
+    result_schema: ResultSchema = Field(
+        default_factory=ResultSchema, description=_RESULT_SCHEMA_DESCRIPTION
     )
     tables: List[Table] = Field(
         default_factory=list, description=_PLAN_TABLES_DESCRIPTION

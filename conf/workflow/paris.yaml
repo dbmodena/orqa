@@ -42,6 +42,31 @@ pandas:
 blend:
   xash_size: 128
   max_cell_length: 128
+  # DuckDB, for building and searching the index (orqa/blend_index.py): the
+  # memory it may use before spilling to temp_directory (null: <index>/duckdb_tmp),
+  # and its threads. A build's peak memory follows memory_limit, not table size.
+  duckdb_memory_limit: 16GB
+  duckdb_threads: 16
+  duckdb_temp_directory: null
+  # ART index on cell_value, as BLEND builds it. Off: DuckDB builds it in memory
+  # (~300M cells did not fit in 8 GB), it doubles the index on disk, and it only
+  # sped up lookups of a handful of values.
+  create_value_index: false
+  # Nomination seeds, as in the OrQA paper: every column with >= seed_min_distinct
+  # distinct values and <= seed_max_null_share missing, minus row numbers.
+  # seed_with_proposer: an LLM picks the join columns instead.
+  seed_min_distinct: 10
+  seed_max_null_share: 0.8
+  seed_with_proposer: false
+  # true: the OrQA paper's search (each seed column's top_k_results_per_task hits are
+  # all partners, no union search, top_k_neighbors not applied); false: plus one union
+  # search, fused by reciprocal rank and cut at top_k_neighbors like semantic
+  paper_search: true
+  # Index format: "value" = one row per distinct token per column with its row
+  # count (orqa/value_index.py), ~6% of BLEND's cell index, same join search.
+  index_format: value
+  # Row-number columns take no place in the join search on the partner side.
+  exclude_row_number_partners: true
   clean_args:
     lowercase: True
     bad_tokens:
@@ -95,10 +120,11 @@ tasks:
     verbose: True
 
   candidates_discovery:
-    # discovery pipeline: 'blend' (BLEND+SLOTH) or 'semantic' (embeddings+HNSW)
+    # discovery pipeline: 'blend' (BLEND value index) or 'semantic' (embeddings+HNSW)
     method: semantic
     n_random_dataset_seeds: 20
-    min_dataset_height: 10
+    # query tables and partners with fewer rows are skipped, for every method (OrQA paper: 30)
+    min_dataset_height: 30
     # Column-count ceiling for a table to enter the pipeline AT ALL. A table
     # WIDER than this is filtered out during indexing/embedding — treated
     # exactly like a table with no rows or no columns — so it never reaches
@@ -111,12 +137,19 @@ tasks:
     max_path_length: 5
     sm_macro_avg_threshold: 0.5
     sm_micro_avg_threshold: 0.5
-    # Embedding + clustering discovery
+    # K, 10 for both methods. Semantic: at most top_k_neighbors partners per
+    # table, cluster-mates above cosine_similarity_threshold only. BLEND: each
+    # seed column's top_k_results_per_task best tables, all of them partners
+    # under blend.paper_search (top_k_neighbors applies only without it).
     top_k_neighbors: 10
+    top_k_results_per_task: 10
     # bge-m3's cosines run higher than cohere's: 0.79 keeps the 3.09 neighbors per table
     # cohere gave at 0.75 (measured 2026-11-07 on the same tables and clusters).
     cosine_similarity_threshold: 0.79
     correlation_threshold: 0.5
+    # join-correlations at or above this |r| are dropped: the same measure in
+    # another copy, release or unit of the table (null keeps them)
+    max_correlation: 0.999
     correlation_method: pearson
     embedding_batch_size: 64
     # The metadata texts' model: bge-m3 on OrQA's embedding server (src/solr/embedder.py),
@@ -127,8 +160,35 @@ tasks:
     cluster_overlap_margin: 0.1
     max_cluster_size: 60
     sm_matcher: coma
-    tokens_budget: 100_000_000
+    # No token limit: the dedicated endpoint is not paid by token (2026-11-26).
+    tokens_budget: null
     max_datasets_to_process: 1000
+    # ── The new discovery phase (blend_revival.md section 4), decided 2026-11-24/25.
+    # Each switch off (false / 0 / null) restores the earlier behaviour.
+    # Semantic partners by exact cosine search over every eligible table.
+    exact_neighbors: true
+    # Drop a pair only when no column pair shares a value AND COMA's best match < 0.5.
+    evidence_filter: true
+    # Column pairs sharing values shown to the pair selector.
+    value_evidence_pairs: 10
+    # Execute join claims (>= 10 joined rows on BLEND tokens) and check unions
+    # (>= 2 aligned columns covering >= half the wider table, same kinds, not a copy).
+    execute_joins: true
+    check_unions: true
+    # Fan-out ratio F = sum(a*b) / sum(max(a,b)) over shared key values: join and
+    # join-correlation claims kept at F <= 1.1 (replaces the 5M-row cap).
+    max_join_fanout: 1.1
+    # Pair memory rule: a partner is a candidate only when both tables' estimated
+    # peak loads sum to at most this (GB).
+    max_pair_load_gb: 64
+    # Walks treat stored edges as verified: no COMA threshold, no weight.
+    walk_on_verified_edges: true
+    # Fixed query tables, the same for both methods, no frontier expansion.
+    query_tables: 300
+    # Pairs judged concurrently (LLM calls in flight); logs stay in rank order.
+    pair_workers: 8
+    # The OrQA paper's Scorer as a second judge of every pair (the 2x2 grid).
+    scorer: true
   query_generation:
     kind: "SQL"
     max_response_tokens: 300

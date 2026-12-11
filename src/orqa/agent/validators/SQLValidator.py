@@ -9,6 +9,7 @@ prompt teaches for that situation (number text, date text, offsets, GROUP
 BY, quoting), never a generic CAST.
 """
 
+import json
 import re
 from typing import Any
 
@@ -16,6 +17,8 @@ import duckdb
 import pandas as pd
 
 from .QueryValidator import QueryValidator
+from .sql_ties import tie_alternatives, tie_probe
+from .ties import MAX_TIE_ALTERNATIVES, TiedResultError, reference_json
 from orqa.utils.undecodable_names import undecodable_matches
 from ...utils import summarize_large_value
 
@@ -568,6 +571,52 @@ class SQLValidator(QueryValidator):
             raise ValueError(self._explain_duckdb_error(e, query)) from e
         finally:
             con.close()
+
+    def _record_tie_alternatives(self, query: dict, code: str, dataframes: list,
+                                 table_names: list, result: Any, ties: list) -> None:
+        """Every equally valid answer of a query whose final ``ORDER BY ...
+        LIMIT n`` cuts through tied rows (see ``sql_ties``): one probe run
+        gives the tied block, each way of filling the tied places is an
+        alternative. More than ``MAX_TIE_ALTERNATIVES`` ways fails the query."""
+        query.pop("alternative_results", None)
+        query.pop("result_ties", None)
+        probe_spec = tie_probe(code)
+        if probe_spec is None:
+            return
+        probe_sql, n, key_count, key_names = probe_spec
+        try:
+            probe = self._run_in_sandbox(self._run_query, args=(probe_sql, dataframes, table_names))
+        except Exception:
+            return  # the probe is a check, never a reason to fail the query
+        tie, choices = tie_alternatives(
+            probe, n, key_count, MAX_TIE_ALTERNATIVES,
+            key_names=key_names, planned_keys=getattr(self, "_planned_sort_keys", None),
+        )
+        if tie is None:
+            return
+        if choices is None:
+            raise TiedResultError(
+                "TIED RESULT — the answer depends on which of several equal values the query keeps "
+                f"(LIMIT {tie['n']} cuts through {tie['pool']} rows tied at {tie['value']} and keeps "
+                f"{tie['pick']}): more than {MAX_TIE_ALTERNATIVES} different answers are equally "
+                "correct, so the question has no usable answer."
+            )
+
+        def records(frame: pd.DataFrame) -> list:
+            return json.loads(json.dumps(reference_json(frame), default=str))
+
+        def rows_key(rows: list) -> str:
+            return json.dumps(sorted(json.dumps(r, sort_keys=True, default=str) for r in rows))
+
+        main_key = rows_key(records(result)) if isinstance(result, pd.DataFrame) else None
+        found: dict = {}
+        for frame in choices:
+            rows = records(frame)
+            found.setdefault(rows_key(rows), rows)
+        alternatives = [rows for key, rows in found.items() if key != main_key]
+        if alternatives:
+            query["alternative_results"] = alternatives
+            query["result_ties"] = [tie]
 
     # ------------------------------------------------------------------
     # Feedback

@@ -1,32 +1,19 @@
-from blend import BLEND
-from blend.indexing import index_tables
-
 from conf import OrQAConfig
 
+from .blend_index import build_blend_index
 
-def create_blend_index(cfg: OrQAConfig):
-    cfg.indexing.index_folder_path.mkdir(parents=True, exist_ok=True)
 
-    index = BLEND(
-        cfg.indexing.index_database_path,
-        clean_args=cfg.blend_opts.clean_args,
-        xash_size=cfg.blend_opts.xash_size,
-        max_cell_length=cfg.blend_opts.max_cell_length,
-    )
+def create_blend_index(cfg: OrQAConfig) -> dict:
+    """The `index` step: build the index BLEND's join search runs on, BLEND's
+    own cell index (``orqa.blend_index``) or the column value index
+    (``orqa.value_index``, ``blend.index_format: value``)."""
+    if cfg.blend_opts is not None and cfg.blend_opts.index_format == "value":
+        from .value_index import build_value_index
 
-    logging_path = cfg.logging_path / "indexing" / "blend.log"
-    logging_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    print(" INDEXING TABLES WITH BLEND ".center(100, "="))
-    print(f"Index verbose: {cfg.indexing.verbose}")
-
-    index_tables(
-        index,
-        cfg.datasets_path,
-        logfile_path=logging_path,
-        log_stdout=cfg.indexing.verbose,
-        load_opts=cfg.polars_opts.scan[cfg.crawling.download_format],
-        max_workers=cfg.indexing.max_process_workers,
-        max_queue_size=1000,
-    )
+        print(" INDEXING TABLES: COLUMN VALUE INDEX ".center(100, "="))
+        manifest = build_value_index(cfg)
+    else:
+        print(" INDEXING TABLES WITH BLEND ".center(100, "="))
+        manifest = build_blend_index(cfg)
     print(" INDEXING COMPLETED ".center(100, "="))
+    return manifest

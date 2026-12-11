@@ -6,6 +6,7 @@ from typing import Any, Callable, List, Optional, Sequence, Union
 from uuid import uuid4
 
 
+from orqa.agent.validators.ties import planned_sort_keys
 from orqa.agent.llm_client.LLMClientStructured import LLMClientStructured
 from orqa.agent.planning.provenance import plan_derived_columns
 from orqa.agent.prompting import GenerationEnrichmentPrompt, build_generation_prompt
@@ -538,6 +539,12 @@ class LLMClientStatementGenerator(LLMClientStructured):
             # (QueryValidator._check_expected_result_type).
             "expected_result_type": plan.get("expected_result_type", ""),
             "expected_result_description": plan.get("expected_result_description", ""),
+            # Row count, column names/dtypes and label sources the plan
+            # promised (QueryValidator._check_result_schema).
+            "result_schema": plan.get("result_schema") or {},
+            # The columns the plan ranks by: ties are judged on these only
+            # (validators/ties.py), never on a sort column the code adds.
+            "sort_keys": planned_sort_keys(plan),
             # Columns the plan's steps declare they CREATE (see each step's
             # `produces`). Resolved and checked at planning time, so the
             # validator can tell a legitimate derived column from a

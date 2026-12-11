@@ -10,7 +10,9 @@ import queue as queue_module
 import re
 import multiprocessing as mp
 import numbers
+import unicodedata
 import warnings
+from datetime import date, datetime
 import numpy as np
 import pandas as pd
 
@@ -25,6 +27,8 @@ import pandas as pd
 _BENIGN_NUMPY_STATS_WARNING = r"(invalid value encountered|divide by zero encountered|Degrees of freedom)"
 
 from orqa.utils import prepare_dataframe
+from .ties import CheckedResult, TiedResultError  # noqa: F401 (TiedResultError: re-exported)
+from orqa.agent.planning.grain import parse_count_unit
 from orqa.utils import memory_guard
 from orqa.utils.undecodable_names import escaped_literal, is_undecodable, resolve_undecodable_name
 
@@ -135,17 +139,25 @@ def _sandbox_error_text(e: BaseException) -> str:
     return msg
 
 
-def _sandbox_worker(queue: mp.Queue, fn, args: tuple) -> None:
+def _is_allocation_failure(e: BaseException) -> bool:
+    text = str(e).strip().lower()
+    return not text or "unable to allocate" in text or "bad_alloc" in text or "out of memory" in text
+
+
+def _sandbox_worker(queue: mp.Queue, fn, args: tuple, cap=None) -> None:
     """Execute *fn* inside the sandbox process.
 
     The parent process enforces a timeout via p.join(timeout=...).
-    No OS-level memory limit is applied.
+    Memory: ``cap`` (memory_guard.ChildCap) puts this process in its own
+    cgroup with a kernel-enforced limit, or sets its data limit; the parent
+    also polls the machine's free memory.
 
     Every outcome — including BaseException escapes like a generated
     ``raise SystemExit`` and results the queue cannot pickle — must be
     reported through the queue: an empty queue makes the parent report a
     misleading "sandbox crashed" error.
     """
+    memory_guard.child_cap_enter(cap)
     try:
         # Out of memory, the kernel kills this process, not the run that
         # forked it: a filter copying most of a 45 GB table (nyc taxi trips)
@@ -167,6 +179,11 @@ def _sandbox_worker(queue: mp.Queue, fn, args: tuple) -> None:
         queue.put((
             "error",
             "MemoryError",
+            # Under RLIMIT_DATA a failed allocation (numpy's "Unable to
+            # allocate", Arrow's or C++'s bad_alloc, a bare MemoryError) is the
+            # cap's doing; a validator's own diagnosis is kept.
+            memory_guard.child_cap_feedback(cap)
+            if cap is not None and cap.rlimit and _is_allocation_failure(e) else
             _sandbox_error_text(e) if str(e).strip() else (
                 "The code ran out of memory. "
                 "Likely cause: a huge intermediate result (a join on a non-unique key, a cartesian product, "
@@ -240,59 +257,77 @@ def run_in_sandbox(fn, args: tuple = (), *, timeout: float, exc_types: "dict | N
     back by type name, mapped through ``exc_types`` (``SANDBOX_EXC_TYPES``).
     """
     exc_types = SANDBOX_EXC_TYPES if exc_types is None else exc_types
+    # Heavy work waits while the memory watchdog has paused it (others hold
+    # the machine's memory).
+    memory_guard.wait_if_paused("a code run")
     result_queue = mp.Queue()
+    # The child's own memory cap (kernel-enforced with a delegated cgroup).
+    cap = memory_guard.child_cap_begin()
     p = mp.Process(
         target=_sandbox_worker,
-        args=(result_queue, fn, args),
+        args=(result_queue, fn, args, cap),
         daemon=True,
     )
     # The machine's free memory when the child starts: the child is stopped
     # when it takes the machine under the floor (memory_guard), well before
     # the kernel's OOM killer, which acts only once the machine thrashes.
     free_at_start = memory_guard.available_bytes()
-    p.start()
-    # Read the queue WHILE the worker runs. mp.Queue feeds its payload
-    # through a pipe from a background thread, and the child cannot exit
-    # until the parent has drained it: joining first (what this used to
-    # do) deadlocked on any result above the pipe buffer (~64 KB, a few
-    # thousand rows) until the timeout, which was then reported as a
-    # cartesian product.
-    deadline = time.monotonic() + timeout
-    message = None
-    while message is None:
-        try:
-            message = result_queue.get(timeout=0.2)
-        except queue_module.Empty:
-            free = memory_guard.sandbox_should_stop(free_at_start) if p.is_alive() else None
-            if free is not None:
-                p.kill()
-                p.join()
-                raise MemoryError(memory_guard.sandbox_memory_feedback(free))
-            if not p.is_alive():
-                # Dead without a message: one last short read, the feeder
-                # thread may have flushed just before exit.
-                try:
-                    message = result_queue.get(timeout=2)
-                except queue_module.Empty:
-                    break
-            elif time.monotonic() > deadline:
-                p.kill()
-                p.join()
-                raise TimeoutError(
-                    f"The code ran for more than {timeout}s and was stopped.\n"
-                    "Likely causes: a join on a non-unique or missing key (a cartesian product), "
-                    "a row-by-row loop or apply over a large table, a sort/distinct over the whole "
-                    "raw table, or a regex over millions of rows.\n"
-                    "Fix: join on the full key the plan declares, filter and aggregate before joining, "
-                    "and use vectorised column operations instead of loops or apply."
-                )
-    p.join(timeout=10)
-    if p.is_alive():
-        p.kill()
-        p.join()
+    try:
+        p.start()
+    except BaseException:
+        memory_guard.child_cap_end(cap)
+        raise
+    cap_info: dict = {}
+    try:
+        # Read the queue WHILE the worker runs. mp.Queue feeds its payload
+        # through a pipe from a background thread, and the child cannot exit
+        # until the parent has drained it: joining first (what this used to
+        # do) deadlocked on any result above the pipe buffer (~64 KB, a few
+        # thousand rows) until the timeout, which was then reported as a
+        # cartesian product.
+        deadline = time.monotonic() + timeout
+        message = None
+        while message is None:
+            try:
+                message = result_queue.get(timeout=0.2)
+            except queue_module.Empty:
+                free = memory_guard.sandbox_should_stop(free_at_start) if p.is_alive() else None
+                if free is not None:
+                    p.kill()
+                    p.join()
+                    raise MemoryError(memory_guard.sandbox_memory_feedback(free))
+                if not p.is_alive():
+                    # Dead without a message: one last short read, the feeder
+                    # thread may have flushed just before exit.
+                    try:
+                        message = result_queue.get(timeout=2)
+                    except queue_module.Empty:
+                        break
+                elif time.monotonic() > deadline:
+                    p.kill()
+                    p.join()
+                    raise TimeoutError(
+                        f"The code ran for more than {timeout}s and was stopped.\n"
+                        "Likely causes: a join on a non-unique or missing key (a cartesian product), "
+                        "a row-by-row loop or apply over a large table, a sort/distinct over the whole "
+                        "raw table, or a regex over millions of rows.\n"
+                        "Fix: join on the full key the plan declares, filter and aggregate before joining, "
+                        "and use vectorised column operations instead of loops or apply."
+                    )
+        p.join(timeout=10)
+        if p.is_alive():
+            p.kill()
+            p.join()
+    finally:
+        if p.is_alive():
+            p.kill()
+            p.join()
+        cap_info = memory_guard.child_cap_end(cap, p.exitcode)
 
     if message is None:
         exit_code = p.exitcode
+        if cap_info.get("oom_kill"):
+            raise MemoryError(memory_guard.child_cap_feedback(cap))
         hint = (
             " Exit code -9 usually means the OS killed it (out of memory)."
             if exit_code == -9 else ""
@@ -692,6 +727,231 @@ class QueryValidator(ABC):
             "before aggregating. A result that answers nothing is not a valid answer."
         )
 
+    @staticmethod
+    def _null_cells(result: Any) -> dict:
+        """``{column: missing cells}`` over the whole result (a Series is one
+        column named by it); computed in the sandbox before the result is cut
+        to its head."""
+        try:
+            frame = result.to_frame() if isinstance(result, pd.Series) else result
+            if not isinstance(frame, pd.DataFrame) or frame.empty:
+                return {}
+            counts = frame.isna().sum()
+            return {str(c): int(n) for c, n in counts.items() if int(n) > 0}
+        except Exception:
+            return {}
+
+    def _check_result_no_nulls(self, result: Any) -> None:
+        """Reject a result with a missing value in any cell.
+
+        A benchmark answer is compared value by value: a missing cell left by
+        an outer join (a group with no rows in one table), a ratio with no
+        previous period, or a group whose label is missing cannot be matched
+        by anyone who computed the same thing correctly."""
+        if not isinstance(result, (pd.DataFrame, pd.Series)) or self._is_empty_result(result):
+            return
+        try:
+            cells = result.attrs.get("orqa_null_cells")
+        except Exception:
+            cells = None
+        if cells is None:
+            cells = self._null_cells(result)
+        if not cells:
+            return
+        shown = ", ".join(f'"{c}" in {n} row{"s" if n != 1 else ""}' for c, n in list(cells.items())[:6])
+        raise ValueError(
+            f"MISSING VALUES IN THE RESULT — cells with no value: {shown} "
+            f"(of {self._total_rows(result)} rows).\n"
+            "Every cell of the answer must hold a value:\n"
+            "- a count or total for a group with no matching rows is 0: fill it after the join "
+            "or merge (e.g. `.fillna(0)` on that count/total column);\n"
+            "- a row whose value cannot be computed (no previous period to compare with, a group "
+            "missing from one of the tables) is dropped, not left empty;\n"
+            "- a group whose label is missing is dropped, unless the question asks about records "
+            "with no label.\n"
+            "Never invent a value to fill the cell (0, \"\", \"N/A\" where the quantity does not "
+            "exist for that row): a 0 is only right when the quantity exists and is zero.\n"
+            "Fix the CODE; do not change the question or the plan."
+        )
+
+    # -------------------------------------------------- result schema (plan)
+    _DATE_TEXT = re.compile(r"^\d{4}-\d{2}(-\d{2})?([ T].*)?$")
+
+    @staticmethod
+    def _label_key(value: Any) -> str:
+        """A label as compared with its source column: whole numbers without
+        a decimal part, text without case, accents or extra spaces."""
+        if isinstance(value, (bool, np.bool_)):
+            return str(bool(value)).casefold()
+        if isinstance(value, numbers.Number):
+            number = float(value)
+            return str(int(number)) if number.is_integer() else repr(number)
+        if isinstance(value, (pd.Timestamp, datetime, date)):
+            return pd.Timestamp(value).isoformat()
+        text = unicodedata.normalize("NFKD", str(value))
+        text = "".join(ch for ch in text if not unicodedata.combining(ch))
+        return " ".join(text.split()).casefold()
+
+    @classmethod
+    def _dtype_mismatch(cls, values: list, dtype: str) -> list:
+        """The values (first few) that do not have the declared dtype."""
+        def ok(v: Any) -> bool:
+            if dtype == "boolean":
+                return isinstance(v, (bool, np.bool_))
+            if isinstance(v, (bool, np.bool_)):
+                return False
+            if dtype == "integer":
+                return isinstance(v, numbers.Number) and float(v).is_integer()
+            if dtype == "decimal":
+                return isinstance(v, numbers.Number)
+            if dtype == "text":
+                return isinstance(v, str)
+            if dtype == "date":
+                return isinstance(v, (pd.Timestamp, datetime, date, np.datetime64, pd.Period)) or (
+                    isinstance(v, str) and bool(cls._DATE_TEXT.match(v.strip()))
+                )
+            return True
+        return [v for v in values if not ok(v)][:5]
+
+    def _source_labels(self, source: str) -> "set | None":
+        """The label keys of a stored column (``Alias.column``), cached."""
+        cache = self.__dict__.setdefault("_source_label_cache", {})
+        if source in cache:
+            return cache[source]
+        alias, _, column = source.partition(".")
+        frames = dict(zip(self.table_names, self.dataframes))
+        frame = frames.get(alias)
+        labels = None
+        if frame is not None and column in frame.columns:
+            labels = {self._label_key(v) for v in frame[column].dropna().unique()}
+        cache[source] = labels
+        return labels
+
+    def _result_columns(self, result: Any, expected: str, declared: list) -> "tuple[pd.DataFrame, int]":
+        """The result as a frame whose columns line up with the schema, and
+        its full row count."""
+        if expected in ("number", "text", "boolean"):
+            value = self._unwrap_scalar(result)
+            return pd.DataFrame({declared[0]["name"]: [value]}), 1
+        total = self._total_rows(result) if hasattr(result, "__len__") else 1
+        if isinstance(result, pd.Series):
+            if expected == "table":
+                index_named = any(name is not None for name in result.index.names)
+                if index_named or not isinstance(result.index, pd.RangeIndex):
+                    return result.reset_index(), total
+            return result.to_frame(name=declared[0]["name"] if len(declared) == 1 else result.name), total
+        if isinstance(result, pd.DataFrame):
+            if expected == "list" and result.shape[1] == 1:
+                return result.set_axis([declared[0]["name"]], axis=1), total
+            return result, total
+        if isinstance(result, (list, tuple)):
+            if len(declared) == 1:
+                return pd.DataFrame({declared[0]["name"]: list(result)}), len(result)
+            return pd.DataFrame(list(result)), len(result)
+        return pd.DataFrame({declared[0]["name"]: [result]}), 1
+
+    def _count_bound(self, unit_text: Any) -> "tuple[int, str] | None":
+        """The most a count with this declared unit can be: the distinct
+        values of the counted column(s), or the rows of the counted table(s)."""
+        unit = parse_count_unit(unit_text if isinstance(unit_text, str) else None)
+        if unit is None:
+            return None
+        frames = dict(zip(self.table_names, self.dataframes))
+        try:
+            if unit[0] == "distinct":
+                if len(unit[1]) != 1:
+                    return None
+                alias, _, column = unit[1][0].partition(".")
+                frame = frames.get(alias)
+                if frame is None or column not in frame.columns:
+                    return None
+                return int(frame[column].nunique(dropna=True)), f"{unit[1][0]} has that many distinct values"
+            aliases = unit[1] or list(frames)
+            total = sum(len(frames[a]) for a in aliases if a in frames)
+            return (total, "rows in the counted table(s)") if total else None
+        except Exception:
+            return None
+
+    def _check_result_schema(self, query: dict, result: Any) -> None:
+        """Enforce the plan's ``result_schema`` on the executed result: the
+        row count, the columns by name, each column's dtype, and that every
+        label is a value of the column (or set) it is declared to come from.
+
+        Missing values are left to ``_check_result_no_nulls``; a result whose
+        shape contradicts ``expected_result_type`` never gets here."""
+        schema = query.get("result_schema") or {}
+        if hasattr(schema, "model_dump"):
+            schema = schema.model_dump()
+        declared = [dict(c.model_dump() if hasattr(c, "model_dump") else c) for c in (schema.get("columns") or [])]
+        if not declared or self._is_empty_result(result):
+            return
+        expected = str(query.get("expected_result_type") or "").strip().lower()
+        frame, total = self._result_columns(result, expected, declared)
+        problems = []
+        rows = schema.get("rows")
+        if rows is not None and total != rows:
+            problems.append(f"it has {total} row(s); the plan declares exactly {rows}.")
+        names = [str(c["name"]) for c in declared]
+        actual = [str(c) for c in frame.columns]
+        if expected in ("table", "list"):
+            missing = [n for n in names if n not in actual]
+            extra = [a for a in actual if a not in names]
+            if missing or extra:
+                problems.append(
+                    f"its columns are {actual}; the plan declares {names}"
+                    + (f" (missing {missing}" if missing else " (")
+                    + (f"{', ' if missing else ''}not declared {extra}" if extra else "")
+                    + ")."
+                )
+        for column in declared:
+            name = str(column["name"])
+            if name not in frame.columns:
+                continue
+            values = [v for v in frame[name].tolist() if not (v is None or (isinstance(v, float) and math.isnan(v)))]
+            bad = self._dtype_mismatch(values, str(column.get("dtype") or ""))
+            if bad:
+                problems.append(
+                    f"column '{name}' must hold {column.get('dtype')} values; it holds e.g. {bad[:3]!r}."
+                )
+                continue
+            bound = self._count_bound(column.get("counts"))
+            if bound is not None:
+                over = [v for v in values if isinstance(v, numbers.Number) and v > bound[0]][:3]
+                if over:
+                    problems.append(
+                        f"column '{name}' counts {column.get('counts')}, at most {bound[0]} ({bound[1]}); "
+                        f"it holds {over!r}: the code counts something else (rows where it should count "
+                        "distinct values, or a duplicating join)."
+                    )
+            allowed = column.get("allowed_values") or []
+            source = (column.get("values_from") or "").strip()
+            if allowed:
+                keys = {self._label_key(a) for a in allowed}
+                outside = [v for v in values if self._label_key(v) not in keys][:5]
+                if outside:
+                    problems.append(
+                        f"column '{name}' must be one of {allowed}; it holds {outside!r}."
+                    )
+            elif source:
+                labels = self._source_labels(source)
+                if labels is not None:
+                    outside = [v for v in values if self._label_key(v) not in labels][:5]
+                    if outside:
+                        problems.append(
+                            f"column '{name}' must hold values of {source} as stored; "
+                            f"{outside!r} is not one of them."
+                        )
+        if not problems:
+            return
+        raise ValueError(
+            "RESULT SCHEMA MISMATCH — the executed result is not the result the approved plan "
+            "declares:\n" + "\n".join(f"- {p}" for p in problems) + "\n"
+            "Fix the CODE's final result to match the plan's result schema (row count, column "
+            "names and types, label values taken from the declared column): rename or "
+            "reset_index at the end, cast a column to its type, and return the labels themselves "
+            "rather than codes or counts. Do not change the question or the plan."
+        )
+
     def _null_in_source(self, column: str) -> bool:
         for df in self.dataframes:
             try:
@@ -760,6 +1020,8 @@ class QueryValidator(ABC):
                 actual_query["code"] = query_code
                 # Map ordered_names to their sanitized counterparts
                 sanitized_ordered = [sanitize_lookup[n] for n in ordered_names]
+                # Read by the tie watch in the sandboxed runs (forked: they see it).
+                self._planned_sort_keys = list(actual_query.get("sort_keys") or [])
                 result_data = self._execute_query(query_code, dataframes, sanitized_ordered)
 
                 if result_data is None:
@@ -778,12 +1040,21 @@ class QueryValidator(ABC):
                 self._check_result_finite(result_data)
                 self._check_result_no_infinity(result_data)
                 self._check_result_not_all_null(result_data, ordered_names)
+                self._check_result_no_nulls(result_data)
+                self._check_result_schema(actual_query, result_data)
                 if not self._check_table_usage(query_code, sanitized_names):
                     raise ValueError(self._build_unused_tables_feedback())
                 if not self._check_tables_field_coverage(actual_query):
                     raise ValueError(self._build_tables_field_coverage_feedback())
                 if self._check_table_names_in_question(actual_query["question"]):
                     raise ValueError(self._build_question_tables_feedback())
+                # Last, once the result passed every check: a result whose
+                # ranking cut went through tied rows keeps every equally
+                # valid answer (or fails when there are too many).
+                self._record_tie_alternatives(
+                    actual_query, query_code, dataframes, sanitized_ordered,
+                    result_data, getattr(self, "_last_ties", []),
+                )
 
                 #technical_terms = self._check_technical_terms_in_question(actual_query["question"])
                 #if technical_terms:
@@ -816,7 +1087,21 @@ class QueryValidator(ABC):
         pass
 
     def _execute_query(self, query: str, dataframes: list, table_names: list) -> Any:
-        return self._run_in_sandbox(self._run_query, args=(query, dataframes, table_names))
+        """The code's result; the ties its cuts went through (pandas only)
+        are kept on ``self._last_ties`` for ``_record_tie_alternatives``."""
+        out = self._run_in_sandbox(self._run_query, args=(query, dataframes, table_names))
+        if isinstance(out, CheckedResult):
+            self._last_ties = list(out.ties or [])
+            return out.result
+        self._last_ties = []
+        return out
+
+    def _record_tie_alternatives(self, query: dict, code: str, dataframes: list,
+                                 table_names: list, result: Any, ties: list) -> None:
+        """Keep every equally valid answer of a result that went through a
+        tie. No tie is watched for SQL; PandasValidator implements it."""
+        query.pop("alternative_results", None)
+        query.pop("result_ties", None)
 
     @abstractmethod
     def _build_empty_result_feedback(self) -> str:

@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
@@ -41,6 +42,8 @@ import numpy as np
 from solr.index import SolrDatasetIndex, local_files_by_resource_id
 
 METADATA_V1 = "metadata-v1"
+# What an empty column name or a missing column description is stored as (solr_document).
+COLUMN_BLANK = " "
 DATE_FIELDS = ("created_at", "modified_at")
 # Texts per embedding request (LakeGen's indexer: 16).
 EMBED_BATCH = 16
@@ -68,19 +71,75 @@ def solr_timestamp(value: Any) -> Optional[str]:
     return parsed.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+# A file name made only of these words says nothing about the table (LakeGen's
+# lakegen.utils.naming.FORMAT_LABELS and FILLER_WORDS: the two must stay equal).
+FORMAT_LABELS = frozenset({
+    "csv", "tsv", "xls", "xlsx", "ods", "json", "geojson", "xml", "zip", "pdf", "txt", "kml", "kmz", "api",
+    "html", "htm", "rdf", "wfs", "wms", "parquet", "shp", "shapefile", "doc", "docx", "rss", "atom",
+})
+FILLER_WORDS = frozenset({
+    "download", "downloads", "file", "files", "data", "link", "links", "resource", "open", "format", "export",
+    "view", "here", "click", "dataset", "table", "attachment", "preview", "the", "a", "an", "of", "for", "in",
+    "on", "and", "or", "to", "as", "this",
+})
+_EXTENSION = re.compile(r"\.(?:" + "|".join(sorted(FORMAT_LABELS)) + r")\s*$", re.IGNORECASE)
+_FORMAT_TOKEN = re.compile(r"(?<![0-9a-z])(?:" + "|".join(sorted(FORMAT_LABELS)) + r")(?![0-9a-z])", re.IGNORECASE)
+_EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]|\{\s*\}")
+_SEPARATORS = " -–—_,;:/|"
+
+
+def search_title(title: Any, resource_name: Any) -> str:
+    """The title a table is searched under: the dataset's title, then the
+    file's own name when that name adds something.
+
+    A CKAN dataset holds several files, often one per period ("Dataset: IPO
+    payments" holds "2023 January Return", ...); with the dataset title alone
+    search cannot tell them apart, with the file name alone ("CSV",
+    "2023 January Return") it loses the subject. The name loses a trailing
+    file extension and standalone format tokens, and the leading dataset
+    title when it repeats it; it is dropped when nothing but format or filler
+    words is left ("CSV", "CSV Download") or when the title already contains
+    it. The title is returned exactly as given when no name is added, so a
+    record without a file name of its own keeps its title. Same rule as
+    LakeGen's DuckDB catalogue (``lakegen.utils.naming.search_title``).
+    """
+    given = str(title or "")
+    title = " ".join(given.split())
+    raw = " ".join(str(resource_name or "").split())
+    name = _EXTENSION.sub("", raw)
+    name = _EMPTY_BRACKETS.sub(" ", _FORMAT_TOKEN.sub(" ", name))
+    name = re.sub(r"\s+", " ", name).strip(_SEPARATORS)
+    if title and name.casefold().startswith(title.casefold()):
+        name = name[len(title):].strip(_SEPARATORS)
+    words = [w for w in re.split(r"[^0-9a-zA-Z]+", name) if w]
+    informative = any(w.casefold() not in FORMAT_LABELS and w.casefold() not in FILLER_WORDS for w in words)
+    if not informative or name.casefold() in title.casefold():
+        return given if title else raw
+    return f"{title} {name}" if title else name
+
+
 def solr_document(record: dict[str, Any], indexed_ts: str) -> dict[str, Any]:
     """One normalized record as a flat Solr document, its columns aligned.
 
+    ``title`` is :func:`search_title` (the dataset title and the file's own
+    name); ``resource_name`` keeps the file's name as published.
+
     Every ``columns.*`` array has one entry per column: Solr drops an empty
-    string, which would shift the arrays the client zips back together. So
-    a missing name, label or type falls back, and descriptions are kept
-    only when every column has one.
+    string (the configset's ``remove-blank``), which would shift the arrays
+    the client zips back together. So an empty name (a file's unnamed
+    column) and the description of a column without one are stored as
+    ``COLUMN_BLANK``, a single space: kept by Solr, stripped by every reader
+    (LakeGen's catalogue, :func:`metadata_v1`). A missing label falls back to
+    the name, a missing type to ``text``.
     """
     document = {
         key: value
         for key, value in record.items()
         if key != "columns" and value not in (None, "", [])
     }
+    title = search_title(record.get("title"), record.get("resource_name"))
+    if title:
+        document["title"] = title
     for field in DATE_FIELDS:
         if field in document:
             stamp = solr_timestamp(document[field])
@@ -90,14 +149,15 @@ def solr_document(record: dict[str, Any], indexed_ts: str) -> dict[str, Any]:
                 document.pop(field)
     columns = [column for column in record.get("columns") or [] if isinstance(column, dict)]
     if columns:
-        names = [str(column.get("name") or f"column_{i}") for i, column in enumerate(columns)]
+        names = [str(column.get("name") or "") or COLUMN_BLANK for column in columns]
         document["columns.name"] = names
         document["columns.label"] = [
-            str(column.get("label") or name) for column, name in zip(columns, names, strict=True)
+            str(column.get("label") or "") or name for column, name in zip(columns, names, strict=True)
         ]
         document["columns.type"] = [str(column.get("type") or "text") for column in columns]
-        if all(str(column.get("description") or "").strip() for column in columns):
-            document["columns.description"] = [str(column["description"]) for column in columns]
+        descriptions = [str(column.get("description") or "").strip() for column in columns]
+        if any(descriptions):
+            document["columns.description"] = [text or COLUMN_BLANK for text in descriptions]
     document["indexed_ts"] = indexed_ts
     return document
 
@@ -142,8 +202,19 @@ def served_documents(
     records: Iterable[dict[str, Any]], local_files: dict[str, Path], indexed_ts: str
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The documents of the records whose table OrQA serves, and a report
-    of what was left out."""
-    served = {rid: path for rid, path in local_files.items() if path.stat().st_size > 0}
+    of what was left out.
+
+    A table is served when its file is not empty and, for a CSV, every row
+    has as many fields as the header (:func:`csv_is_rectangular`): a reader
+    cannot load a ragged CSV as one table (Valencia's "Estado de liquidación
+    de gastos": 4,200 of 56,853 rows with unquoted commas), so LakeGen's lake
+    holds no table for it and a document would point at nothing."""
+    from orqa.normalize_metadata import csv_is_rectangular
+
+    non_empty = {rid: path for rid, path in local_files.items() if path.stat().st_size > 0}
+    ragged = sorted(rid for rid, path in non_empty.items()
+                    if path.suffix.lower() == ".csv" and not csv_is_rectangular(path))
+    served = {rid: path for rid, path in non_empty.items() if rid not in ragged}
     documents, without_table, duplicates = [], 0, []
     claimed: set[str] = set()
     for record in records:
@@ -159,7 +230,8 @@ def served_documents(
     report = {
         "records_without_a_served_table": without_table,
         "duplicate_records": duplicates[:20],
-        "empty_tables": len(local_files) - len(served),
+        "empty_tables": len(local_files) - len(non_empty),
+        "ragged_csv_tables": ragged,
         "tables_without_a_record": len(set(served) - claimed),
     }
     return documents, report

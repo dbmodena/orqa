@@ -1,5 +1,7 @@
+import threading
 from typing import Any, Optional, Literal
 import copy
+import io
 import json
 import logging
 import re
@@ -74,11 +76,50 @@ def _pl_csv_opts_with_sniffed_separator(dataset_path: Path, opts: dict) -> dict:
     return csv_opts
 
 
+class PolarsPanicError(RuntimeError):
+    """A polars read that panicked on every attempt, as an ordinary error."""
+
+
+# Reads after the first that a polars panic gets before it becomes an error.
+PANIC_RETRIES = 2
+
+
+def _read_csv_retrying_panics(
+    dataset_path: Path, csv_opts: dict, source: Optional[io.BytesIO] = None
+) -> pl.DataFrame:
+    """``pl.read_csv``, retried when polars panics.
+
+    A polars panic (pyo3's PanicException) derives from BaseException, so the
+    ``except Exception`` around a read does not see it and it ends the
+    process. One such panic stopped the Bologna BLEND discovery run on
+    2026-11-26 ("slice index starts at 1 but ends at 0" in polars-io's CSV
+    builder) after thousands of clean reads, and the same files then read
+    fine 600 times over, sequentially and in 8 threads. So retry, then raise
+    an ordinary error the caller's handler can deal with. ``source``, when
+    given, is the file's content re-encoded as UTF-8, read instead of the
+    path."""
+    for attempt in range(PANIC_RETRIES + 1):
+        try:
+            if source is not None:
+                source.seek(0)
+                return pl.read_csv(source, **csv_opts)
+            return pl.read_csv(dataset_path, **csv_opts)
+        except pl.exceptions.PanicException as exc:
+            logging.getLogger(__name__).warning(
+                f"polars panicked reading {dataset_path.name} (attempt {attempt + 1}): {exc}"
+            )
+            last = str(exc)
+    raise PolarsPanicError(f"polars panicked {PANIC_RETRIES + 1} times reading {dataset_path.name}: {last}")
+
+
 def pl_read_dataset(dataset_path: Path, opts: dict = {}) -> pl.DataFrame:
     match dataset_path.suffix:
         case ".csv":
             csv_opts = _pl_csv_opts_with_sniffed_separator(dataset_path, opts)
-            return pl.read_csv(dataset_path, **csv_opts)
+            recoded = _csv_bytes_if_not_utf8(dataset_path)
+            if recoded is not None:
+                return _read_csv_retrying_panics(dataset_path, csv_opts, io.BytesIO(recoded))
+            return _read_csv_retrying_panics(dataset_path, csv_opts)
         case ".parquet":
             return pl.read_parquet(dataset_path, **opts.get("parquet", {}))
         case _:
@@ -91,6 +132,10 @@ def pl_scan_dataset(dataset_path: Path, opts: dict = {}) -> pl.LazyFrame:
     match dataset_path.suffix:
         case ".csv":
             csv_opts = _pl_csv_opts_with_sniffed_separator(dataset_path, opts)
+            recoded = _csv_bytes_if_not_utf8(dataset_path)
+            if recoded is not None:
+                # scan_csv takes a path only; a cp1252 file is small enough to read.
+                return pl.read_csv(io.BytesIO(recoded), **csv_opts).lazy()
             return pl.scan_csv(dataset_path, **csv_opts)
         case ".parquet":
             return pl.scan_parquet(dataset_path, **opts.get("parquet", {}))
@@ -336,6 +381,20 @@ def polars_column_details(df: pl.DataFrame) -> tuple[str, dict]:
     return coldetails, column_typings
 
 
+def take_columns(df: pl.DataFrame, names: list) -> pl.DataFrame:
+    """``df`` restricted to ``names``, matched exactly. ``df.select(names)``
+    parses each name as an expression: a label ``*`` selects every column and
+    ``^code$`` is a regex, which crashes on, or silently changes, tables with
+    such labels."""
+    return pl.DataFrame([df.get_column(name) for name in names])
+
+
+# Held while rendering a table with temporarily changed global display
+# settings (polars ``pl.Config``, pandas ``to_string(max_colwidth=...)``, which
+# sets ``display.max_colwidth`` for the call): those settings are process-wide.
+FORMAT_LOCK = threading.RLock()
+
+
 def load_dataset_info(
     dataset_path: Path,
     polars_opts: dict = {},
@@ -354,15 +413,21 @@ def load_dataset_info(
     that gate ``select_columns`` returns every column — the LLM sees the
     whole table, only re-ordered to front-load relationship columns.
     """
+    from .memory_guard import check_load
+
+    check_load(dataset_path)  # the whole table is read: refuse what would not fit
     df = pl_read_dataset(dataset_path, polars_opts)
     num_columns_raw = df.width
-    df = df.select(select_columns(df.columns, limit_to_n_columns))
+    df = take_columns(df, select_columns(df.columns, limit_to_n_columns))
 
     coldetails, column_typings = polars_column_details(df)
 
     sample = shield_polars_df_for_prompt(df.sample(min(sample_size, df.height), seed=seed))
 
-    with pl.Config(
+    # pl.Config changes process-wide settings and restores them on exit:
+    # under concurrent calls (discovery's pair workers) one thread's exit
+    # resets another's mid-print. FORMAT_LOCK serializes every such render.
+    with FORMAT_LOCK, pl.Config(
         tbl_formatting="MARKDOWN",
         tbl_hide_dataframe_shape=True,
     ):
@@ -383,22 +448,57 @@ def load_dataset_info(
     return info, column_typings
 
 
-def _sniff_csv_separator(dataset_path: Path, sample_bytes: int = 65_536) -> Optional[str]:
-    """Cheaply detect a CSV's delimiter from a small leading sample via
-    ``csv.Sniffer``, so the full read below can stay on pandas' fast C
-    engine with an explicit ``sep`` instead of paying for ``sep=None`` +
-    ``engine="python"`` auto-detection over the WHOLE file — some datasets
-    in this corpus run to 100+MB, where the python engine is markedly
-    slower. Returns ``None`` (caller falls back to pandas' comma default)
-    when the sample is too ambiguous to call (e.g. a single-column file).
-    """
-    import csv as _csv
+# Separators a portal CSV uses, in the order a tie is broken.
+CSV_SEPARATORS = (",", ";", "\t", "|")
+
+
+def decode_csv_bytes(raw: bytes) -> str:
+    """CSV bytes as text: UTF-8 (a BOM dropped) or, when that fails, cp1252,
+    the other encoding the portals publish in (Valencia)."""
     try:
-        with open(dataset_path, "r", encoding="utf-8", errors="replace") as f:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def csv_header_separator(text: str) -> Optional[str]:
+    """The most frequent of ``CSV_SEPARATORS`` in the first line of ``text``;
+    None when the line holds none of them (a single-column file).
+
+    Not ``csv.Sniffer``: on Paris' and Bologna's ";" headers it returned
+    nothing or ",", and a ";" header whose names hold commas ("Fundacion CV
+    Promo., Desarr.") fooled it into "," on Valencia. This rule gives the
+    header LakeGen's tables have for every Valencia, Paris and Bologna CSV
+    (experiments/metadata_columns/PLAN.md, 2026-11-30)."""
+    first_line = text.split("\n", 1)[0]
+    best = max(CSV_SEPARATORS, key=first_line.count)
+    return best if first_line.count(best) else None
+
+
+def _sniff_csv_separator(dataset_path: Path, sample_bytes: int = 65_536) -> Optional[str]:
+    """A CSV's delimiter from its header line (:func:`csv_header_separator`),
+    so the full read can stay on pandas' C engine with an explicit ``sep``
+    instead of ``sep=None`` + ``engine="python"`` over the whole file. None
+    (the caller falls back to the comma default) for a single-column file or
+    an unreadable one."""
+    try:
+        with open(dataset_path, "rb") as f:
             sample = f.read(sample_bytes)
-        return _csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
-    except (_csv.Error, OSError, UnicodeDecodeError):
+    except OSError:
         return None
+    return csv_header_separator(decode_csv_bytes(sample))
+
+
+def _csv_bytes_if_not_utf8(dataset_path: Path) -> Optional[bytes]:
+    """The file re-encoded as UTF-8 when it is not valid UTF-8 (cp1252),
+    else None. Polars reads only UTF-8: without this, Valencia's cp1252
+    headers came out as "APLICACI\ufffdN"."""
+    raw = Path(dataset_path).read_bytes()
+    try:
+        raw.decode("utf-8")
+        return None
+    except UnicodeDecodeError:
+        return decode_csv_bytes(raw).encode("utf-8")
 
 
 def _read_csv_resilient(dataset_path: Path, csv_opts: dict) -> pd.DataFrame:
@@ -679,8 +779,10 @@ def shield_polars_df_for_prompt(
     string_cols = [c for c in df.columns if df[c].dtype == pl.Utf8]
     if not string_cols:
         return df
+    # Series, not pl.col(name): a label such as ``*`` or ``^code$`` would be
+    # read as a wildcard or a regex.
     return df.with_columns([
-        pl.col(c).map_elements(
+        df.get_column(c).map_elements(
             lambda v: summarize_large_value(v, max_chars), return_dtype=pl.Utf8
         )
         for c in string_cols

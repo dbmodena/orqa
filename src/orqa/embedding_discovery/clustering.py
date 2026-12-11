@@ -106,7 +106,8 @@ def build_cluster_neighbors(
             len(overlapping), n, 100 * len(overlapping) / n,
         )
 
-    return {k: list(v) for k, v in neighbors.items()}
+    # Sorted: a set's order depends on the per-process string hash salt.
+    return {k: sorted(v) for k, v in neighbors.items()}
 
 
 def compute_cluster_projection(
@@ -212,7 +213,7 @@ class ClusterNeighborIndex:
         )
 
     def query_neighbors(
-        self, dataset_id: str, top_k: int, cos_threshold: float
+        self, dataset_id: str, top_k: int, cos_threshold: float, allowed: set | None = None
     ) -> list[tuple[str, float]]:
         """Top-k cluster-mates of a dataset above the cosine-similarity
         threshold, most similar first (same contract as the HNSW index)."""
@@ -225,6 +226,8 @@ class ClusterNeighborIndex:
         qn = np.linalg.norm(qv) or 1.0
         scored = []
         for cand_id in candidates:
+            if allowed is not None and cand_id not in allowed:
+                continue
             crow = self._row_of[cand_id]
             cv = self.vectors[crow]
             cn = np.linalg.norm(cv) or 1.0
@@ -232,5 +235,7 @@ class ClusterNeighborIndex:
             if sim >= cos_threshold:
                 scored.append((cand_id, sim))
 
-        scored.sort(key=lambda pair: -pair[1])
+        # Ties (copies have identical metadata embeddings) broken by id, so
+        # the top_k cut is the same in every run.
+        scored.sort(key=lambda pair: (-pair[1], pair[0]))
         return scored[:top_k]

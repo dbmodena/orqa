@@ -1,19 +1,8 @@
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Callable, Literal, Optional
 
 import networkx as nx
-from tqdm import tqdm
-
-from orqa.schema_matching.valentine_matcher import instantiate_matcher, schema_matching
-from orqa.sloth import sloth
-from orqa.utils import pl_read_dataset
-
-THRESHOLD = 0.5
-MAX_WORKERS = 5
-ROUND = 3
 
 
 def _get_metrics(edge_data: dict) -> dict:
@@ -21,215 +10,27 @@ def _get_metrics(edge_data: dict) -> dict:
     return edge_data.get("metrics", edge_data)
 
 
-def _overlap_ok(metrics: dict, overlap_threshold: Optional[float]) -> bool:
-    """Overlap clause of the walk predicates.
-
-    Edges from the classical (BLEND+SLOTH) pipeline carry ``overlap_ratio``
-    and are gated against the threshold; edges from the semantic pipeline
-    don't have the metric — they were value-gated at emission — so the
-    clause passes for them.
-    """
-    if overlap_threshold is None or "overlap_ratio" not in metrics:
-        return True
-    return metrics["overlap_ratio"] >= overlap_threshold
-
-
-def macro_avg_predicate(
-    edge_data: dict, overlap_threshold: Optional[float], macro_threshold: float
-) -> bool:
+def macro_avg_predicate(edge_data: dict, macro_threshold: float) -> bool:
     try:
-        m = _get_metrics(edge_data)
-        return _overlap_ok(m, overlap_threshold) and m["sm_macro_avg"] >= macro_threshold
+        return _get_metrics(edge_data)["sm_macro_avg"] >= macro_threshold
     except Exception:
         return False
 
 
-def micro_avg_predicate(
-    edge_data: dict, overlap_threshold: Optional[float], micro_threshold: float
-) -> bool:
+def micro_avg_predicate(edge_data: dict, micro_threshold: float) -> bool:
     try:
-        m = _get_metrics(edge_data)
-        return _overlap_ok(m, overlap_threshold) and m["sm_micro_avg"] >= micro_threshold
+        return _get_metrics(edge_data)["sm_micro_avg"] >= micro_threshold
     except Exception:
         return False
-
-
-def compute_overlap_metrics(
-    left_table: list[list[Any]],
-    right_table: list[list[Any]],
-    min_width: Optional[int] = None,
-    verbose: bool = False,
-) -> dict:
-    """
-    Analyze a single pair of tables that are already in list of lists format.
-    Returns statistics about the overlap computed with SLOTH (classical
-    pipeline only — the semantic pipeline never calls this).
-    """
-    metrics = []
-
-    result, metrics = sloth(left_table, right_table, metrics=metrics, verbose=verbose)
-
-    if not result or not result[0] or not metrics:
-        return {
-            "overlap_area": 0,
-            "overlap_ratio": 0.0,
-            "num_columns_involved": 0,
-            "num_rows_overlapping": 0,
-        }
-
-    overlap_area = metrics[-2]
-    num_rows_overlapping = metrics[-3]
-    num_columns_involved = metrics[-4]
-
-    left_area = len(left_table) * len(left_table[0])
-    right_area = len(right_table) * len(right_table[0])
-
-    min_area = min(left_area, right_area)
-    overlap_ratio = overlap_area / min_area * 100
-
-    return {
-        "overlap_area": overlap_area,
-        "overlap_ratio": round(overlap_ratio, ROUND),
-        "num_columns_involved": num_columns_involved,
-        "num_rows_overlapping": num_rows_overlapping,
-    }
-
-
-def process_edge(
-    entry: dict,
-    entry_idx: int,
-    datasets_folder: Path,
-    read_opts: dict = {},
-    matcher_name: str = "coma",
-    matcher_kwargs: Optional[dict] = None,
-    verbose: bool = False,
-    extension: str = "csv",
-) -> tuple[int, str, str, str, list, dict, list] | None:
-    """Compute SLOTH overlap + schema-matching metrics for one candidate edge.
-
-    Classical (BLEND) pipeline path. Candidates from the semantic pipeline
-    carry their metrics inline and short-circuit here without any I/O.
-    """
-    q_node = entry["Q"]
-    r_node = entry["R"]
-    task = entry["task"]
-
-    if q_node == r_node:
-        return None
-
-    if "metrics" in entry:
-        # Already verified at emission time — nothing to recompute.
-        r_columns = (
-            [entry["r_key"], entry["r_target"]]
-            if task == "JC"
-            else entry.get("r_columns", [])
-        )
-        return (
-            entry_idx,
-            q_node,
-            r_node,
-            task,
-            r_columns,
-            entry["metrics"],
-            entry.get("matches", []),
-        )
-
-    Q = pl_read_dataset(datasets_folder / f"{q_node}.{extension}", read_opts)
-    R = pl_read_dataset(datasets_folder / f"{r_node}.{extension}", read_opts)
-
-    q_columns = r_columns = None
-    q_key = r_key = None
-
-    match task:
-        case "U":
-            q_columns = entry["q_columns"]
-            r_columns = entry.get("r_columns") or []
-        case "J" | "MJ":
-            q_columns = entry["q_columns"]
-            r_columns = entry["r_columns"]
-        case "JC":
-            q_key = entry["q_key"]
-
-            # BLEND emits r_key/r_target as column indices; the semantic
-            # pipeline emits names. Accept both.
-            r_key = entry["r_key"]
-            r_target = entry["r_target"]
-            if isinstance(r_key, int):
-                r_key = R.columns[r_key]
-            if isinstance(r_target, int):
-                r_target = R.columns[r_target]
-
-            q_columns = [q_key]
-            r_columns = [r_key]
-        case _:
-            raise ValueError(f"Unknown task: {task}")
-
-    metrics = {}
-
-    try:
-        q_columns_values = [Q.get_column(col).to_list() for col in q_columns]
-        r_columns_values = [
-            R.get_column(col).to_list()
-            for col in (r_columns if r_columns else R.columns)
-        ]
-
-        overlap_t = time.time()
-        overlap_metrics = compute_overlap_metrics(
-            q_columns_values,
-            r_columns_values,
-            min_width=len(q_columns),
-            verbose=verbose,
-        )
-        metrics.update(overlap_metrics)
-    except Exception as e:
-        print(f"Error while processing edge with SLOTH: {e}")
-        metrics["overlap_ratio"] = -1
-        overlap_t = time.time()
-    finally:
-        metrics["overlap_time"] = round(time.time() - overlap_t, ROUND)
-
-    match_t = time.time()
-    try:
-        matcher = instantiate_matcher(matcher_name, **(matcher_kwargs or {}))
-        matches, macro_avg, micro_avg = schema_matching(
-            matcher,
-            task,
-            Q.to_pandas(),
-            R.to_pandas(),
-            q_columns,
-            r_columns,
-            q_key,
-            r_key,
-        )
-    except Exception as e:
-        print(f"Error while processing edge with Schema Matcher {matcher_name}: {e}")
-        matches = {}
-        metrics["sm_macro_avg"] = -1
-        metrics["sm_micro_avg"] = -1
-        metrics["sm_n_matches"] = -1
-    else:
-        metrics["sm_macro_avg"] = round(macro_avg, ROUND)
-        metrics["sm_micro_avg"] = round(micro_avg, ROUND)
-        metrics["sm_n_matches"] = len(matches)
-    finally:
-        metrics["sm_time"] = round(time.time() - match_t, ROUND)
-
-    if task == "U" and not r_columns:
-        r_columns = [c2 for (_, c2) in matches.keys()]
-    if task == "JC":
-        r_columns = [r_key, r_target]
-    return (
-        entry_idx,
-        q_node,
-        r_node,
-        task,
-        r_columns,
-        metrics,
-        [(c1, c2, round(s, ROUND)) for (c1, c2), s in matches.items()],
-    )
 
 
 class DatasetMatchesGraph:
+    """Discovery graph: one edge per verified candidate, its metrics as edge
+    attributes. Both discovery pipelines verify candidates before adding them
+    (``embedding_discovery.verification``); the SLOTH re-verification that
+    BLEND candidates used to get here was removed on 2026-11-20 (kept,
+    gitignored, in legacy/sloth)."""
+
     def __init__(self):
         self._G = nx.MultiDiGraph()
 
@@ -247,61 +48,6 @@ class DatasetMatchesGraph:
             self._G.add_edge(
                 entry["Q"], entry["R"], task=entry["task"], **entry.get("metrics", {})
             )
-
-    def add(
-        self,
-        candidate_matches: list[dict],
-        datasets_folder: Path,
-        read_opts: dict,
-        matcher_name: str,
-        matcher_kwargs: Optional[dict] = None,
-        max_workers: Optional[int] = None,
-        verbose: bool = False,
-        extension: str = "csv",
-    ):
-        for entry in candidate_matches:
-            self._G.add_node(entry["Q"])
-            self._G.add_node(entry["R"])
-
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            futures = {
-                executor.submit(
-                    process_edge,
-                    entry,
-                    idx,
-                    datasets_folder,
-                    read_opts,
-                    matcher_name,
-                    matcher_kwargs,
-                    verbose,
-                    extension,
-                )
-                for idx, entry in enumerate(candidate_matches)
-            }
-
-            for future in tqdm(
-                as_completed(futures),
-                desc="Adding edges to the graph",
-                total=len(candidate_matches),
-            ):
-                entry_idx = task = r_columns = None
-                try:
-                    result = future.result(60)
-                    if result:
-                        entry_idx, q_node, r_node, task, r_columns, metrics, matches = (
-                            result
-                        )
-                        if task != "JC":
-                            candidate_matches[entry_idx]["r_columns"] = r_columns
-                        else:
-                            candidate_matches[entry_idx]["r_key"] = r_columns[0]
-                            candidate_matches[entry_idx]["r_target"] = r_columns[1]
-
-                        candidate_matches[entry_idx]["matches"] = matches
-                        candidate_matches[entry_idx]["metrics"] = metrics
-                        self._G.add_edge(q_node, r_node, task=task, **metrics)
-                except Exception as e:
-                    print(f"Error within main process: {e} {entry_idx} {task} {r_columns}")
 
     def expand_one_hop(
         self,
@@ -383,7 +129,6 @@ class DatasetMatchesGraph:
         dataset_id: str,
         n_paths_to_generate: int,
         max_path_length: int,
-        overlap_ratio_threshold: Optional[float],
         macro_avg_threshold: Optional[float],
         micro_avg_threshold: Optional[float],
         seed: int,
@@ -393,12 +138,12 @@ class DatasetMatchesGraph:
             {
                 "edge_labels": ["U"],
                 "weight": "sm_macro_avg" if macro_avg_threshold is not None else None,
-                "predicate": partial(macro_avg_predicate, overlap_threshold=overlap_ratio_threshold, macro_threshold=macro_avg_threshold) if macro_avg_threshold is not None else None,
+                "predicate": partial(macro_avg_predicate, macro_threshold=macro_avg_threshold) if macro_avg_threshold is not None else None,
             },
             {
                 "edge_labels": ["J", "JC"],
                 "weight": "sm_micro_avg" if micro_avg_threshold is not None else None,
-                "predicate": partial(micro_avg_predicate, overlap_threshold=overlap_ratio_threshold, micro_threshold=micro_avg_threshold) if micro_avg_threshold is not None else None,
+                "predicate": partial(micro_avg_predicate, micro_threshold=micro_avg_threshold) if micro_avg_threshold is not None else None,
             },
         ]
 

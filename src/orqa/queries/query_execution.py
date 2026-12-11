@@ -165,21 +165,22 @@ class QueryExecutor:
                 "Make sure the generated code ends with `result = …`."
                 f"Code:\n{code}\nNamespace:\n{namespace}"
             )
+        return self.result_frame(result)
+
+    @staticmethod
+    def result_frame(result: Any) -> pd.DataFrame:
+        """The frame a pandas result is stored as (``query_result`` is its
+        records): a Series as its frame, a plain scalar as ``{"result": x}``,
+        a list as rows, anything else (numpy scalars too) as one row."""
         if isinstance(result, pd.DataFrame):
-            #print(result)
             return result
-        elif isinstance(result, pd.Series):
-            #print(result.to_frame())
+        if isinstance(result, pd.Series):
             return result.to_frame()
-        elif isinstance(result, (int, float, str, bool)):
-            #print( pd.DataFrame([{"result": result}]))
+        if isinstance(result, (int, float, str, bool)):
             return pd.DataFrame([{"result": result}])
-        elif isinstance(result, list):
-            #print(pd.DataFrame(result))
+        if isinstance(result, list):
             return pd.DataFrame(result)
-        else:
-            #print(pd.DataFrame([result]))
-            return pd.DataFrame([result])
+        return pd.DataFrame([result])
 
     @staticmethod
     def _assignment_base_name(node: ast.AST) -> Optional[str]:

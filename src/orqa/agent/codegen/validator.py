@@ -58,6 +58,11 @@ from orqa.agent.llm_client.LLMClientStructured import LLMClientStructured
 from orqa.agent.prompting import PandasValidatorCorrectionPrompt, SQLValidatorCorrectionPrompt
 from orqa.agent.validators.SQLValidator import SQLValidator
 from orqa.agent.validators.PandasValidator import PandasValidator
+from orqa.agent.validators.ties import TiedResultError
+
+# How a terminal error shows in the validator's error text
+# ("<ExceptionName>: <message>"): such a query is dropped, never corrected.
+TERMINAL_ERROR_MARK = TiedResultError.__name__
 
 
 # ── Error formatter ───────────────────────────────────────────────────────────
@@ -329,6 +334,30 @@ class LLMStatementValidator(LLMClientStructured):
                 pending, dataframes, aliases
             )
             approved.extend(passing)
+
+            # A result with too many equally valid answers (a ranking cut
+            # through tied rows) is a property of the data, not of the code:
+            # no correction can fix it, so the query is dropped now with its
+            # own status instead of spending correction cycles.
+            errors_now = _positional_errors(failing, static_errors)
+            terminal = [
+                q for q in failing
+                if TERMINAL_ERROR_MARK in errors_now.get(str(q.get("id")), "")
+            ]
+            if terminal:
+                for q in terminal:
+                    pos = q.get("id")
+                    err = errors_now.get(str(pos), "")
+                    logger.warning("[Validator] Dropped query #%s without correction — %s", pos, err)
+                    all_errors.append(f"[Validator] Dropped query #{pos}: {err}")
+                    all_errors.append({
+                        "query_id": original_ids[pos - 1] if isinstance(pos, int) and 0 < pos <= len(original_ids) else pos,
+                        "terminal_status": "tied_result",
+                        "error": err,
+                    })
+                kept = [i for i, q in enumerate(failing) if q not in terminal]
+                failing = [failing[i] for i in kept]
+                static_errors = [errors_now[str(failing_q.get("id"))] for failing_q in failing]
             pending = failing
 
             logger.info(

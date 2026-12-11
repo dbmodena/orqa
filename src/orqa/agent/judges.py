@@ -179,6 +179,59 @@ class JudgePanel(LLMClientStructured):
             )
         return judges
 
+    # ------------------------------------------------------------------
+    # Voting
+    # ------------------------------------------------------------------
+
+    def evaluate(
+        self, instructions: str, payload: str, **kwargs
+    ) -> tuple[dict, dict]:
+        """Run every judge on the same payload and majority-aggregate.
+
+        ``instructions`` carries ONLY the static judge instructions; they are
+        combined with the (equally static) schema constraint into the system
+        message, so each judge model sees a byte-identical prefix on every
+        call and its provider prompt cache is hit. ``payload`` is the per-item
+        user message.
+
+        Returns ``(judgment, usage_total)`` where ``judgment`` is the
+        aggregated verdict dict — schema fields merged from the majority side,
+        plus a ``panel`` sub-dict holding every per-judge vote — and is never
+        empty (an all-judges-failed panel yields a rejection with the reason).
+        """
+        usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        if not self.is_configured:
+            return (
+                {"approved": False, "feedback": f"Judge panel {self.panel!r} is not configured.", "suggestions": ""},
+                usage_total,
+            )
+
+        system_prompt = self.reform_prompt_constraint(instructions)
+        votes: List[dict] = []
+        with ThreadPoolExecutor(max_workers=len(self.judges)) as pool:
+            future_to_judge = {
+                pool.submit(self._judge_once, judge, system_prompt, payload, **kwargs): judge
+                for judge in self.judges
+            }
+            for future in as_completed(future_to_judge):
+                judge = future_to_judge[future]
+                try:
+                    judgment, usage = future.result()
+                except Exception as exc:  # noqa: BLE001 — one judge must not sink the panel
+                    logger.warning(
+                        "Panel %s judge %s failed: %s", self.panel, judge["model"], exc
+                    )
+                    judgment, usage = {}, {}
+                for key in usage_total:
+                    usage_total[key] += (usage or {}).get(key, 0)
+                votes.append({"index": judge["index"], "judge": judge["model"], "judgment": judgment})
+
+        votes.sort(key=lambda v: v["index"])
+        return self._aggregate(votes), usage_total
+
+    # A verdict is a short output: native JSON-schema decoding is safe there.
+    native_schema: bool = True
+
     def _judge_response_format(self) -> dict:
         return self.response_format()
 

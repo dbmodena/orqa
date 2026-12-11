@@ -295,6 +295,9 @@ def _settings(portal: str) -> dict[str, Any]:
     solr = (tasks.get("search") or {}).get("solr") or {}
     return {
         "write_path": Path(parsed.get("write_path") or ""),
+        # Discovery artifacts carry a _semantic suffix only for that method
+        # (conf.config.load_config); the classical (BLEND) ones carry none.
+        "discovery_suffix": "_semantic" if discovery.get("method", "blend") == "semantic" else "",
         "tokens_budget": int(discovery.get("tokens_budget") or 0),
         "max_datasets": int(discovery.get("max_datasets_to_process") or 0),
         "neighbor_threshold": discovery.get("cosine_similarity_threshold"),
@@ -379,8 +382,9 @@ def _discovery(settings: dict, launcher: dict) -> dict[str, Any]:
     models: dict[str, int] = {}
     for entry in manifest.values():
         models[entry.get("model")] = models.get(entry.get("model"), 0) + 1
-    proposed = _count_jsonl(folder / "proposed_tasks_semantic.json")
-    results = _count_jsonl(folder / "tasks_results_semantic.json")
+    sfx = settings["discovery_suffix"]
+    proposed = _count_jsonl(folder / f"proposed_tasks{sfx}.json")
+    results = _count_jsonl(folder / f"tasks_results{sfx}.json")
     progress = launcher.get("discovery") or {}
     step = launcher["steps"].get("candidates-discovery") or {}
     tokens_left, datasets_left = progress.get("tokens_left"), progress.get("datasets_left")
@@ -404,8 +408,9 @@ def _discovery(settings: dict, launcher: dict) -> dict[str, Any]:
 
 def _query_candidates(settings: dict) -> dict[str, Any]:
     folder = settings["write_path"] / "candidates_discovery"
-    groups = _load_json(folder / "query_candidates_semantic.json")
-    final = _load_json(folder / "final_generation_candidates_semantic.json")
+    sfx = settings["discovery_suffix"]
+    groups = _load_json(folder / f"query_candidates{sfx}.json")
+    final = _load_json(folder / f"final_generation_candidates{sfx}.json")
     return {
         "groups": len(groups) if isinstance(groups, (list, dict)) else None,
         "final": len(final) if isinstance(final, (list, dict)) else None,

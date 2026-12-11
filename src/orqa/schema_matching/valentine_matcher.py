@@ -1,9 +1,23 @@
 import inspect
+import os
 from typing import Any, Literal, Optional
 
 import pandas as pd
-from valentine import algorithms as schema_matchers
-from valentine import valentine_match
+
+# nltk (imported by Valentine's COMA) installs an import guard that refuses
+# any module nltk imports whose file lies under the current working
+# directory. The guard means modules planted in the working directory, but it
+# decides by location, so with the project's .venv inside the repo, starting
+# from the repo root makes every site-packages import nltk does "blocked"
+# (`Blocked import of regex from current working directory`), both at import
+# and when COMA later loads its stopwords. It protects nothing here: OrQA
+# runs as `python src/main.py` or from src/, so the repo root is not on
+# sys.path. nltk's own switch turns it off; must be set before nltk is
+# imported, and an explicit value in the environment is kept.
+os.environ.setdefault("NLTK_DISABLE_IMPORT_SECURITY", "1")
+
+from valentine import algorithms as schema_matchers  # noqa: E402
+from valentine import valentine_match  # noqa: E402
 
 DOCUMENT_TYPE = "csv"
 THRESHOLD = 0.5

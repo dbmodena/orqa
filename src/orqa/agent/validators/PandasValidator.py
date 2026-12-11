@@ -20,6 +20,7 @@ static policy up front with a message that says why.
 import ast
 import builtins
 import functools
+import json
 import re
 import sys
 from collections import defaultdict
@@ -30,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 from .QueryValidator import QueryValidator
+from .ties import CheckedResult, MAX_TIE_ALTERNATIVES, TiedResultError, TieWatch, reference_json, tie_combinations
 from orqa.utils.undecodable_names import escaped_literal, is_undecodable, undecodable_matches
 from ...utils import summarize_large_value
 
@@ -339,6 +341,26 @@ def _value_hint(value: str) -> str:
     )
 
 
+_ALTERNATIVE_ROWS_KEPT = 1_000
+
+
+def _result_records(result: Any) -> Any:
+    """A result as LakeGen stores a reference (``ties.reference_json``), at
+    most ``_ALTERNATIVE_ROWS_KEPT`` rows, JSON-safe."""
+    try:
+        if isinstance(result, (pd.DataFrame, pd.Series)):
+            result = result.iloc[:_ALTERNATIVE_ROWS_KEPT]
+        elif isinstance(result, (list, tuple)):
+            result = list(result)[:_ALTERNATIVE_ROWS_KEPT]
+        return json.loads(json.dumps(reference_json(result), default=str))
+    except Exception:
+        return str(result)
+
+
+def _records_key(records: list) -> str:
+    return json.dumps(records, sort_keys=True, default=str)
+
+
 class PandasValidator(QueryValidator):
     """Validator for pandas queries."""
 
@@ -349,12 +371,56 @@ class PandasValidator(QueryValidator):
         is a plan-level outcome, not a code bug."""
         return len(ordered_names) == 1
 
-    def _run_query(self, query: str, dataframes: list, table_names: list) -> Any:
+    def _run_query(self, query: str, dataframes: list, table_names: list, steering=None) -> Any:
+        """Run the code with the memory guards and the tie watch on; the
+        result comes back with the ties its cuts went through. ``steering``
+        chooses which tied rows each cut keeps (see ``ties.TieWatch``)."""
         restore = _patch_pandas(max_mb=self.mem_limit_mb)
+        watch = TieWatch(steering, planned_keys=getattr(self, "_planned_sort_keys", None))
+        restore_ties = watch.install()
         try:
-            return self._exec(query, dataframes, table_names)
+            return CheckedResult(self._exec(query, dataframes, table_names), watch.ties)
         finally:
+            restore_ties()
             restore()
+
+    def _record_tie_alternatives(self, query: dict, code: str, dataframes: list,
+                                 table_names: list, result: Any, ties: list) -> None:
+        """Every equally valid answer of a result whose cuts went through
+        tied rows: the code is re-run once per way of filling the tied
+        places, and each distinct result other than ``result`` is kept in
+        ``query["alternative_results"]``, in LakeGen's reference format
+        (``ties.reference_json``).
+
+        A tie that does not change the final answer leaves nothing. More than
+        ``MAX_TIE_ALTERNATIVES`` ways fails the query: no code change makes
+        such an answer unique."""
+        query.pop("alternative_results", None)
+        query.pop("result_ties", None)
+        combos = tie_combinations(ties)
+        if combos is None:
+            described = "; ".join(
+                f"{t['how']}({t['n']}) cuts through {t['pool']} rows tied at {t['value']} "
+                f"and keeps {t['pick']}" for t in ties
+            )
+            raise TiedResultError(
+                "TIED RESULT — the answer depends on which of several equal values the code "
+                f"keeps ({described}): more than {MAX_TIE_ALTERNATIVES} different answers are "
+                "equally correct, so the question has no usable answer."
+            )
+        main_key = _records_key(_result_records(result))
+        found: dict = {}
+        for steering in combos:
+            try:
+                out = self._run_in_sandbox(self._run_query, args=(code, dataframes, table_names, steering))
+            except Exception:
+                continue
+            records = _result_records(out.result if isinstance(out, CheckedResult) else out)
+            found.setdefault(_records_key(records), records)
+        alternatives = [records for key, records in found.items() if key != main_key]
+        if alternatives:
+            query["alternative_results"] = alternatives
+            query["result_ties"] = ties
 
     def _exec(self, query: str, dataframes: list, table_names: list) -> Any:
         # Full builtins minus the forbidden names: what the judge-time
@@ -438,11 +504,13 @@ class PandasValidator(QueryValidator):
         if isinstance(result, (pd.DataFrame, pd.Series)):
             total = len(result)
             null_columns = self._all_null_columns(result)
+            null_cells = self._null_cells(result)
             if total > _RESULT_ROWS_KEPT:
                 result = result.head(_RESULT_ROWS_KEPT)
             try:
                 result.attrs["orqa_total_rows"] = total
                 result.attrs["orqa_null_columns"] = null_columns
+                result.attrs["orqa_null_cells"] = null_cells
             except Exception:  # a subclass without attrs: the head is still fine
                 pass
         return result

@@ -407,6 +407,8 @@ def _generate_single_table_slot(
     generate: Callable[[Path], dict],
     max_replacements: int = MAX_SINGLE_TABLE_REPLACEMENTS,
     on_skip: Optional[Callable[[Path, dict], None]] = None,
+    excluded: Optional[Callable[[Path], Optional[str]]] = None,
+    on_excluded: Optional[Callable[[Path, str], None]] = None,
 ) -> SingleTableSlot:
     """Generate for ``primary``; while the run reports it unretrievable
     (``UNRETRIEVABLE_STATUS``) drop it and try the next of ``replacements``.
@@ -414,10 +416,21 @@ def _generate_single_table_slot(
     Only that status skips a table — any other outcome (success, a failure,
     "no_valid_question", ...) is the slot's result, exactly as before. A
     skipped table leaves nothing behind: the caller writes no entry for it.
+    ``excluded`` (the size rule) is asked first: a table it names a reason
+    for is skipped the same way, before anything is loaded or generated.
     """
     skipped: list[Path] = []
     candidate: Optional[Path] = primary
     while candidate is not None:
+        reason = excluded(candidate) if excluded is not None else None
+        if reason is not None:
+            skipped.append(candidate)
+            if on_excluded is not None:
+                on_excluded(candidate, reason)
+            if len(skipped) > max_replacements:
+                break
+            candidate = next(replacements, None)
+            continue
         start = __import__("time").perf_counter()
         content = generate(candidate)
         elapsed = __import__("time").perf_counter() - start
@@ -564,8 +577,14 @@ def create_statements(
     retrieval_contract_max_top_k: int = 20,
     retrieval_contract_single_table_top_k: int = 1,
     max_question_corrections: int = 5,
+    max_table_load_gb: Optional[float] = memory_guard.DEFAULT_MAX_TABLE_LOAD_GB,
 ) -> list[dict]:
     bad_tokens = bad_tokens or []
+    # Size rule: tables over max_table_load_gb (or unreadable) are never
+    # loaded; estimates shared with discovery's pair memory rule.
+    table_sizes = memory_guard.TableSizes(
+        candidates_file.parent / "load_estimates.json", max_table_load_gb,
+    )
 
     if datasets_metadata is None:
         datasets_metadata = {}
@@ -603,6 +622,10 @@ def create_statements(
                 seed=seed, limit_to_n_columns=max_cols, scan_opts=scan_opts,
             )
         )
+    left_out = table_sizes.exclusions(involved_paths)
+    if left_out:
+        print(f"Table analysis: {len(left_out)} table(s) left out by the size rule.")
+        involved_paths = [p for p in involved_paths if p.stem not in left_out]
     TableAnalysisAgent(
         config_path,
         analysis_cache_path,
@@ -704,8 +727,14 @@ def create_statements(
                 if spent:
                     __import__("time").sleep(_compute_timeout(spent))
 
+            def _on_excluded(path: Path, line: str, st_idx: int = st_idx) -> None:
+                print(f"[st_{st_idx}] {line} — no entry written; trying another table.")
+
             try:
-                slot = _generate_single_table_slot(csv_path, replacements, _generate, on_skip=_on_skip)
+                slot = _generate_single_table_slot(
+                    csv_path, replacements, _generate, on_skip=_on_skip,
+                    excluded=table_sizes.exclusion, on_excluded=_on_excluded,
+                )
             except memory_guard.InsufficientMemoryError as exc:
                 print(f"[st_{st_idx}] Skipped, too large for the memory free: {exc} — no entry written; a later run retries it.")
                 continue
@@ -718,12 +747,17 @@ def create_statements(
             finally:
                 # The group's tables are gone: hand their memory back (Arrow's
                 # allocator keeps it otherwise, ~40 GB after a taxi table).
+                rss_before = memory_guard.rss_bytes()
                 memory_guard.release_unused()
+                memory_guard.log_memory(
+                    "group_end", group=str_idx, table=csv_path.stem,
+                    rss_before_gb=None if rss_before is None else round(rss_before / memory_guard.GB, 2),
+                )
             if slot.path is None:
                 print(
-                    f"[st_{st_idx}] No table found within the top "
-                    f"{retrieval_contract_single_table_top_k} after {len(slot.skipped)} "
-                    "attempt(s) — no entry written for this slot."
+                    f"[st_{st_idx}] No usable table (left out by the size rule or not "
+                    f"found within the top {retrieval_contract_single_table_top_k}) after "
+                    f"{len(slot.skipped)} attempt(s) — no entry written for this slot."
                 )
                 continue
             if slot.path != csv_path:
@@ -753,6 +787,10 @@ def create_statements(
         dataset_paths, aliases, metadatas, involved_cols = _build_match_inputs(
             match, csv_folder, datasets_metadata, extension
         )
+        left_out = table_sizes.exclusions(dataset_paths)
+        if left_out:
+            print(f"[{idx}] {'; '.join(left_out.values())} — no entry written.")
+            continue
 
         match_for_planner = _get_match_for_planner(match)
         if match_for_planner is None:
@@ -779,7 +817,12 @@ def create_statements(
             )
             continue
         finally:
+            rss_before = memory_guard.rss_bytes()
             memory_guard.release_unused()
+            memory_guard.log_memory(
+                "group_end", group=str_idx, tables=list(aliases.values()),
+                rss_before_gb=None if rss_before is None else round(rss_before / memory_guard.GB, 2),
+            )
 
         generation_time = __import__("time").perf_counter() - start
 
@@ -1108,4 +1151,5 @@ def _generate_statements(cfg: OrQAConfig) -> None:
             retrieval_contract_max_top_k=cfg.search.retrieval_contract.max_top_k,
             retrieval_contract_single_table_top_k=cfg.search.retrieval_contract.single_table_top_k,
             max_question_corrections=cfg.statement_generation.max_question_corrections,
+            max_table_load_gb=cfg.max_table_load_gb,
         )

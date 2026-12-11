@@ -17,6 +17,7 @@ STEP_CHOICES = (
     "crawl",
     "clean",
     "normalize-metadata",
+    "fill-metadata-columns",
     "build-solr-core",
     "index",
     "candidates-discovery",
@@ -105,6 +106,11 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         choices=STEP_CHOICES,
         help="One or more workflow steps to execute, in the order provided.",
+    )
+    parser.add_argument(
+        "--discovery-method",
+        choices=("semantic", "blend"),
+        help="Override tasks.candidates_discovery.method of the workflow yaml.",
     )
     return parser
 
@@ -247,14 +253,12 @@ def _step_callable_path(step: str, spec: TargetSpec, cfg) -> str:
             "method to 'blend' to use the classical pipeline."
         )
     if step == "candidates-discovery":
-        if cfg.candidates_discovery.method == "semantic":
-            # embeddings + HNSW + Valentine
-            return "orqa.embedding_discovery.pipeline:candidates_discovery"
-        # BLEND index + SLOTH/Valentine verification
-        return "orqa.candidates_generation:candidates_discovery"
+        # One loop for every method; the method only picks the nominator.
+        return "orqa.discovery.loop:candidates_discovery"
 
     step_paths = {
         "normalize-metadata": "orqa.normalize_metadata:normalize_metadata",
+        "fill-metadata-columns": "orqa.normalize_metadata:fill_metadata_columns",
         "build-solr-core": "solr.build:build_solr_core",
         "index": "orqa.indexing:create_blend_index",
         "generate-query-candidates": "orqa.query_candidates:generate_query_candidates",
@@ -278,6 +282,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    if args.discovery_method:
+        os.environ["ORQA_DISCOVERY_METHOD"] = args.discovery_method
     try:
         cfg = load_cfg(spec, out=sys.stdout)
     except (FileNotFoundError, RuntimeError, ValueError) as exc:

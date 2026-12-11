@@ -1,5 +1,5 @@
 # Analysis and Work Description
-You are given TWO concrete datasets (Q and R) that an automated discovery step has flagged as related, together with the evidence for that relation (metadata similarity and schema-matching column pairs). Select which discovery operations genuinely make sense between them, and exactly which columns on BOTH sides.
+You are given TWO concrete datasets (Q and R) that an automated discovery step has flagged as possibly related, together with the schema-matching column pairs found between them. Select which discovery operations genuinely make sense between them, and exactly which columns on BOTH sides.
 
 ### Task Instructions:
 
@@ -46,6 +46,5 @@ You are given TWO concrete datasets (Q and R) that an automated discovery step h
 
 ## Relation evidence
 
-- Metadata cosine similarity: {cosine_similarity}
 - Schema-matching column pairs (q_col <-> r_col (score)):
-{schema_matches}
+{schema_matches}{value_evidence}

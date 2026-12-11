@@ -8,9 +8,12 @@ records. It is designed to be callable from higher-level scripts such as
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import json
 import re
+import sys
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -101,10 +104,169 @@ def normalize_file(
 
 
 def normalize_metadata(cfg: OrQAConfig) -> list[dict]:
-    """Normalize the metadata file referenced by an OrQA config."""
-    input_path = cfg.original_metadata_filepath
-    output_path = cfg.normalized_metadata_filepath
-    return normalize_file(input_path, cfg.source, output_path)
+    """Normalize the metadata file referenced by an OrQA config, then give
+    every record whose table is served the table's own column names
+    (:func:`fill_columns_from_tables`)."""
+    records = normalize_file(cfg.original_metadata_filepath, cfg.source)
+    report = fill_columns_from_tables(records, cfg.datasets_path, cfg.datasets_format)
+    print(f"[normalize-metadata] columns from the tables: {report}", flush=True)
+    _write_records(records, cfg.normalized_metadata_filepath)
+    return records
+
+
+def fill_metadata_columns(cfg: OrQAConfig) -> dict[str, int]:
+    """The ``fill-metadata-columns`` step: :func:`fill_columns_from_tables` on
+    the existing normalized metadata file, leaving its other fields as they
+    are. The file is backed up once, beside it, as ``<name>.bak-<date>``."""
+    path = Path(cfg.normalized_metadata_filepath)
+    records = json.loads(path.read_text(encoding="utf-8"))
+    backup = path.with_name(f"{path.name}.bak-{datetime.now():%Y-%m-%d}")
+    if not backup.exists():
+        backup.write_bytes(path.read_bytes())
+    report = fill_columns_from_tables(records, cfg.datasets_path, cfg.datasets_format)
+    _write_records(records, path)
+    print(f"[fill-metadata-columns] {path} (backup {backup.name}): {report}", flush=True)
+    return report
+
+
+def _write_records(records: list[dict], output_path: Path | str) -> None:
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as file:
+        json.dump(records, file, indent=2, ensure_ascii=False)
+
+
+# ------------------------------------------------- columns from the tables
+#
+# A record's columns are the columns of the table it describes: the names a
+# reader of that table sees, in the table's order. CKAN publishes no column
+# list, Socrata lists API field names (``job__``) beside the labels its files
+# use (``Job #``), and an ODS dataset can come without its fields, so the
+# portal's list alone is not the table's. The portal's label, description and
+# type are kept for every column it describes.
+
+# Separators a portal CSV uses, in the order a tie is broken.
+_CSV_SEPARATORS = (",", ";", "\t", "|")
+# Bytes read to find a CSV header; a header longer than this is cut.
+_HEADER_BYTES = 1 << 20
+
+
+def fill_columns_from_tables(
+    records: list[dict], datasets_path: Path | str, datasets_format: str
+) -> dict[str, int]:
+    """Set the ``columns`` of every record whose table is served to that
+    table's header (in place).
+
+    Tables are matched to records by resource id the way the Solr core and
+    retrieval match them (:func:`solr.index.local_files_by_resource_id`). Each
+    header name becomes a column; the portal column whose name or label is the
+    same name (ignoring case and repeated spaces) lends its label, description
+    and type. Portal columns that are not in the table are dropped. Records
+    without a served table, and records of an empty or unreadable table, keep
+    their columns. Returns counts of what was done.
+    """
+    from solr.index import local_files_by_resource_id
+
+    files = local_files_by_resource_id(Path(datasets_path), datasets_format)
+    report = {
+        "records": len(records), "served": 0, "filled": 0, "empty_tables": 0, "unreadable_tables": 0,
+        "portal_columns_kept": 0, "portal_columns_not_in_table": 0, "table_columns_without_portal_entry": 0,
+    }
+    for record in records:
+        path = files.get(str(record.get("resource_id") or ""))
+        if path is None:
+            continue
+        report["served"] += 1
+        if path.stat().st_size == 0:
+            report["empty_tables"] += 1
+            continue
+        try:
+            header = _table_header(path)
+        except Exception:  # noqa: BLE001 — any unreadable table keeps its record as it is
+            report["unreadable_tables"] += 1
+            continue
+        portal = {}
+        for column in record.get("columns") or []:
+            for key in (_column_key(column.get("name")), _column_key(column.get("label"))):
+                if key and key not in portal:
+                    portal[key] = column
+        used: set[int] = set()
+        columns = []
+        for name, table_type in header:
+            match = portal.get(_column_key(name))
+            if match is None:
+                report["table_columns_without_portal_entry"] += 1
+                columns.append({"name": name, "label": name, "description": None, "type": table_type})
+                continue
+            used.add(id(match))
+            report["portal_columns_kept"] += 1
+            columns.append({
+                "name": name,
+                "label": _clean_text(match.get("label")) or name,
+                "description": _clean_html(match.get("description")),
+                "type": _clean_text(match.get("type")) or table_type,
+            })
+        report["portal_columns_not_in_table"] += sum(
+            1 for column in record.get("columns") or [] if id(column) not in used
+        )
+        # Not _normalize_columns: it strips names ("City " is a name in NYC's
+        # files) and drops empty ones (a UK file's unnamed index column).
+        record["columns"] = columns
+        report["filled"] += 1
+    return report
+
+
+def _decoded_csv(raw: bytes) -> str:
+    """CSV bytes as text: UTF-8 (a BOM dropped), else cp1252."""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def _csv_separator(text: str) -> str:
+    """The most frequent of ``_CSV_SEPARATORS`` in the first line, not
+    csv.Sniffer: a ";"-separated header whose names hold commas ("Fundacion
+    CV Promo., Desarr.") fooled the sniffer into "," on Valencia."""
+    first_line = text.split("\n", 1)[0]
+    return max(_CSV_SEPARATORS, key=first_line.count)
+
+
+def csv_is_rectangular(path: Path) -> bool:
+    """Whether every non-blank row of a CSV has as many fields as its header."""
+    csv.field_size_limit(sys.maxsize)
+    text = _decoded_csv(Path(path).read_bytes())
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=_csv_separator(text))
+    width = len(next(rows, []))
+    return all(len(row) == width for row in rows if row)
+
+
+def _column_key(value: Any) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _table_header(path: Path) -> list[tuple[str, str | None]]:
+    """``(name, type)`` of each column of a Parquet or CSV table, in order.
+
+    A CSV is decoded as UTF-8 (a BOM dropped) or, when that fails, as
+    cp1252, the other encoding the portals publish in; its separator is the
+    most frequent of ``_CSV_SEPARATORS`` in the header line. Names are kept
+    exactly as written, spaces and empty names included: they are what a
+    reader of the table must write. CSV columns have no type.
+    """
+    if path.suffix.lower() == ".parquet":
+        import pyarrow.parquet as pq
+
+        return [(field.name, str(field.type)) for field in pq.read_schema(path)]
+    if path.suffix.lower() != ".csv":
+        raise ValueError(f"no header reader for {path.suffix!r} tables")
+    with path.open("rb") as file:
+        raw = file.read(_HEADER_BYTES)
+    if len(raw) == _HEADER_BYTES and b"\n" in raw:
+        raw = raw[: raw.rindex(b"\n")]
+    text = _decoded_csv(raw)
+    row = next(csv.reader(io.StringIO(text), delimiter=_csv_separator(text)), [])
+    return [(name, None) for name in row]
 
 
 def _normalize_source(source: str) -> MetadataSource:

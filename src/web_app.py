@@ -382,7 +382,7 @@ def _read_clusters(cfg) -> dict:
 
     Loads the persisted ``clusters.json`` when present (written by a live
     ``candidates-discovery-semantic`` run — see
-    ``embedding_discovery.pipeline.pipeline``); otherwise computes it
+    ``embedding_discovery.pipeline.build_neighbor_index``); otherwise computes it
     on-demand from the cached embeddings (deterministic given the same
     seed) and memoizes the result to that same path, so the expensive part
     — the embeddings themselves — is never recomputed, only the cheap

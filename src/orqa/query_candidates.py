@@ -83,15 +83,16 @@ def _has_aligned_union_columns(task_spec: dict) -> bool:
     """True when a union task's ``q_columns``/``r_columns`` are a positional
     correspondence selected on the concrete (Q, R) pair.
 
-    Only the semantic pipeline's pair task selection emits one (see
-    ``structured_outputs.PairUnionTask``: same length, ``q_columns[i]`` pairs
-    with ``r_columns[i]``). It is recognised by the pair's metadata cosine
-    similarity, which only that pipeline records in ``metrics``.
+    The pair selector emits one (``structured_outputs.PairUnionTask``: same
+    length, ``q_columns[i]`` pairs with ``r_columns[i]``). The discovery loop
+    flags it ``aligned_columns`` for every method; older semantic outputs are
+    recognised by the cosine similarity in ``metrics``. BLEND outputs from
+    before 2026-11-20 are not aligned.
     """
     q_columns = task_spec.get("q_columns") or []
     r_columns = task_spec.get("r_columns") or []
     return (
-        "cosine_sim" in (task_spec.get("metrics") or {})
+        ("cosine_sim" in (task_spec.get("metrics") or {}) or task_spec.get("aligned_columns") is True)
         and len(q_columns) == len(r_columns) > 0
     )
 
@@ -103,9 +104,11 @@ def _make_union_match(task_spec, df_q, df_r, alias_q, alias_r):
     kept as they are, each pair annotated with the schema matcher's score for
     it (``None`` when the matcher did not score that pair).
 
-    Classical (BLEND) pipeline: ``q_columns``/``r_columns`` are NOT a
+    Classical (BLEND) pipeline before 2026-11-20 (its unions are aligned
+    since, as above): ``q_columns``/``r_columns`` are NOT a
     correspondence — ``q_columns`` is the LLM-proposed subset of the query
-    table's schema, while ``r_columns`` (see ``matches_graph.process_edge``) is
+    table's schema, while ``r_columns`` (from the SLOTH verification, removed
+    2026-11-20; see legacy/sloth/matches_graph_verification.py) is
     every candidate-table column that showed up *anywhere* in an unfiltered,
     un-scored COMA schema-matcher pass over the two FULL schemas. The two lists
     have different provenance and routinely differ wildly in length (a handful
@@ -341,9 +344,10 @@ def process_group(
             ds_i, ds_j = aliases[alias_i], aliases[alias_j]
 
             for op in operations:
-                # Prefer the forward orientation; fall back to the reversed
-                # one — a pair contributes from ONE orientation per operation
-                # type, every distinct task of it once.
+                # Both orientations: BLEND stores what each table found from
+                # its own side of the pair. The fingerprint is
+                # direction-free, so a relationship stored from both sides
+                # counts once.
                 lookups = (
                     ((ds_i, ds_j, op), alias_i, alias_j),
                     ((ds_j, ds_i, op), alias_j, alias_i),
@@ -364,7 +368,6 @@ def process_group(
                             relationships.append(relationship)
                             for alias, cols in result["columns"].items():
                                 all_columns[alias].update(cols)
-                    break
 
     if not relationships:
         log.group_filtered(list(aliases.values()), "no relationship found")
@@ -377,7 +380,11 @@ def process_group(
     return {
         "aliases":          aliases,
         "relationships":    relationships,
-        "columns_by_table": {k: list(v) for k, v in all_columns.items()},
+        # In the table's column order (a set's order changes between runs).
+        "columns_by_table": {
+            k: [c for c in dfs[k].columns if c in v] + sorted(v - set(dfs[k].columns))
+            for k, v in all_columns.items()
+        },
     }
 
 
@@ -398,7 +405,7 @@ def generate_walk_groups(cfg: OrQAConfig, G: matches_graph.DatasetMatchesGraph) 
         with open(cd.seeds_datasets_path) as file:
             seed_ids = json.load(file)
     else:
-        from .embedding_discovery.pipeline import get_seed_datasets
+        from .discovery.tables import get_seed_datasets
         seed_ids = [d[0] for d in get_seed_datasets(cfg)]
 
     log.walks_start(len(seed_ids))
@@ -415,9 +422,9 @@ def generate_walk_groups(cfg: OrQAConfig, G: matches_graph.DatasetMatchesGraph) 
                 dataset_id,
                 cd.n_paths_for_dataset,
                 path_length,
-                cd.overlap_ratio_threshold,
-                cd.sm_macro_avg_threshold,
-                cd.sm_micro_avg_threshold,
+                # Verified edges (every claim executed): no COMA threshold, no weight.
+                None if cd.walk_on_verified_edges else cd.sm_macro_avg_threshold,
+                None if cd.walk_on_verified_edges else cd.sm_micro_avg_threshold,
                 cfg.seed,
             ):
                 if len(walk["datasets"]) < 2:

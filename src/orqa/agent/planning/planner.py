@@ -44,6 +44,7 @@ from orqa.agent.prompting.models import (
     _DIFFICULTY_LEVELS,
     _RESULT_TYPES,
     PandasPlanStep,
+    ResultSchema,
     PandasQueryPlan,
     PandasQueryPlanSet,
     SQLPlanStep,
@@ -52,6 +53,8 @@ from orqa.agent.prompting.models import (
     TableStats,
 )
 from orqa.agent.prompting.prompts import QueryPlannerPrompt, render_column_statistics
+from orqa.agent.planning.filter_counts import filter_count_errors
+from orqa.agent.planning.grain import parse_count_unit
 from orqa.agent.planning.provenance import compose_feedback, resolve_plan_columns
 from orqa.agent.structured_outputs import QueryLink, Table
 from orqa.utils.undecodable_names import escaped_literal, resolve_plan_names
@@ -153,6 +156,8 @@ GENERATION_MAX_TOKENS = 65536
 # (recoveries on the 1st, 2nd, 3rd and 4th all occurred); the former single
 # re-request shipped free-text plans the judges then rejected.
 STRUCTURAL_RETRIES = 4
+# Seconds to run one plan's filter conditions on its tables.
+FILTER_CHECK_TIMEOUT = 60
 REVISE_RETRIES = 3
 
 
@@ -163,6 +168,117 @@ class PlanValidationError(ValueError):
     that does not exist in any referenced table, or has no steps
     (Requirements 5.3-5.5).
     """
+
+
+# What each declared shape allows in the result schema: a single value is
+# one row of one column of these dtypes.
+_SCALAR_SCHEMA_DTYPES = {
+    "number": {"integer", "decimal"},
+    "boolean": {"boolean"},
+    "text": {"text", "date"},
+}
+
+
+# Operations whose output is a count of rows or of distinct values.
+_COUNTING_OPERATIONS = {"count", "size", "nunique", "len", "n", "row_count", "count_rows"}
+
+
+def clear_counts_on_totals(plan: Any) -> list:
+    """Drop ``counts`` from every result column a step produces by something
+    other than counting: the sum of a stored count column (electors, cases)
+    is a total, not a count of rows, and can exceed the rows — the
+    validator's count bound would reject a correct answer. Returns the
+    cleared column names."""
+    producers: dict = {}
+    for step in getattr(plan, "steps", None) or []:
+        for derived in getattr(step, "produces", None) or []:
+            producers[derived.name] = str(derived.operation or "").strip().lower()
+        aggregations = (getattr(step, "params", None) or {}).get("aggregations")
+        if isinstance(aggregations, dict):
+            for name, how in aggregations.items():
+                if isinstance(how, str):
+                    producers.setdefault(name, how.strip().lower())
+    cleared = []
+    schema = getattr(plan, "result_schema", None)
+    for col in getattr(schema, "columns", None) or []:
+        operation = producers.get(col.name)
+        if not (col.counts or "").strip() or not operation:
+            continue
+        if operation.startswith("count") or operation.replace(" ", "_") in _COUNTING_OPERATIONS:
+            continue
+        col.counts = None
+        cleared.append(col.name)
+    return cleared
+
+
+def _result_schema_errors(plan: Any, known_aliases: set, raw_columns_by_alias: dict) -> list:
+    """Every way ``plan.result_schema`` contradicts the plan or the tables.
+
+    The schema must agree with ``expected_result_type`` (a single number,
+    text or yes/no is one row of one column of a matching dtype; a list is
+    one column), name each column once, and point ``values_from`` at a column
+    a table stores (``Alias.column``): the validator reads that column's
+    values to check the result's labels.
+    """
+    schema = getattr(plan, "result_schema", None)
+    columns = list(getattr(schema, "columns", None) or [])
+    if not columns:
+        return ["`columns` is empty: declare one entry per result column (one for a single value)."]
+    errors = []
+    names = [c.name.strip() for c in columns]
+    if any(not n for n in names):
+        errors.append("every column needs a `name`.")
+    duplicates = sorted({n for n in names if n and names.count(n) > 1})
+    if duplicates:
+        errors.append(f"duplicate column name(s) {duplicates}.")
+    rows = schema.rows
+    if rows is not None and rows < 1:
+        errors.append(f"`rows` is {rows}: a result has at least one row (null when it depends on the data).")
+    expected = str(getattr(plan, "expected_result_type", "") or "").lower()
+    if expected in _SCALAR_SCHEMA_DTYPES:
+        if rows != 1 or len(columns) != 1:
+            errors.append(
+                f"expected_result_type '{expected}' is a single value: `rows` must be 1 with exactly "
+                f"one column (got rows={rows}, {len(columns)} column(s))."
+            )
+        allowed = _SCALAR_SCHEMA_DTYPES[expected]
+        if columns and columns[0].dtype not in allowed:
+            errors.append(
+                f"a '{expected}' answer has dtype {' or '.join(sorted(allowed))}, not '{columns[0].dtype}'."
+            )
+    elif expected == "list" and len(columns) != 1:
+        errors.append(f"expected_result_type 'list' is one column of values (got {len(columns)}).")
+    for col in columns:
+        unit_text = (getattr(col, "counts", None) or "").strip()
+        if unit_text:
+            unit = parse_count_unit(unit_text)
+            if col.dtype != "integer":
+                errors.append(f"column '{col.name}': `counts` is for an integer count, not a {col.dtype} value.")
+            elif unit is None:
+                errors.append(
+                    f"column '{col.name}': counts {unit_text!r} must be `rows`, `rows of Alias` or "
+                    "`distinct Alias.column`."
+                )
+            else:
+                for ref in unit[1]:
+                    alias, _, column = ref.partition(".")
+                    if alias not in known_aliases or (unit[0] == "distinct" and column not in raw_columns_by_alias.get(alias, set())):
+                        errors.append(f"column '{col.name}': counts names {ref!r}, which is not a stored column/alias.")
+        source = (col.values_from or "").strip()
+        if not source:
+            continue
+        alias, _, column = source.partition(".")
+        if not column or alias not in known_aliases:
+            errors.append(
+                f"column '{col.name}': values_from {source!r} must be `Alias.column` with one of "
+                f"{sorted(known_aliases)} (null for a value the code computes)."
+            )
+        elif column not in raw_columns_by_alias.get(alias, set()):
+            errors.append(
+                f"column '{col.name}': {alias} has no stored column {column!r}; values_from names a "
+                "column of the table as stored (null when the code builds the label itself)."
+            )
+    return errors
 
 
 class QueryPlannerClient(LLMClientStructured):
@@ -314,6 +430,7 @@ class QueryPlanner:
 
         constraint_links = self._build_constraint_links(match, involved_cols, aliases)
         known_columns = self._known_columns(stats)
+        self._remember_frames(aliases, dfs)
 
         prompt = self._build_prompt(
             analyses, aliases, constraint_links, stats, languages,
@@ -464,6 +581,7 @@ class QueryPlanner:
         languages = list(languages or [])
         constraint_links = self._build_constraint_links(match, involved_cols, aliases)
         known_columns = self._known_columns(stats)
+        self._remember_frames(aliases, dfs)
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         base_prompt = self._build_prompt(
@@ -721,7 +839,33 @@ class QueryPlanner:
                 + "\n→ every step needs `op` (exactly one of the listed values), `description`, "
                 "`tables` (a list of aliases) and `columns` (a list of column names)."
             )
-        return self.validate_plan(candidate, aliases, known_columns)
+        cleared = clear_counts_on_totals(candidate)
+        if cleared:
+            logger.info("Result column(s) %s are totals, not counts: `counts` dropped.", cleared)
+        validated = self.validate_plan(candidate, aliases, known_columns)
+        # Each filter's stated row count against the rows its condition
+        # really keeps (planning/filter_counts.py).
+        filter_errors = filter_count_errors(
+            validated, getattr(self, "_check_frames", {}),
+            "PANDAS" if self._is_pandas else "SQL", timeout=FILTER_CHECK_TIMEOUT,
+        )
+        if filter_errors:
+            raise PlanValidationError(
+                "a filter does not keep the rows it says:\n"
+                + "\n".join(f"- {e}" for e in filter_errors)
+            )
+        return validated
+
+    def _remember_frames(self, aliases: dict, dfs: Optional[Sequence[Any]]) -> None:
+        """The tables in scope, by alias, for checking the plans' filters."""
+        self._check_frames = dict(zip(list(aliases or {}), list(dfs or [])))
+
+    def forget_frames(self) -> None:
+        """Drop the tables of the group just planned. The planner lives for
+        the whole run: the frames kept for the filter checks held the last
+        group's tables into the next group's load (8 GB after nyc gsgx-6efw,
+        2026-11-28). The orchestrator calls this when a group ends."""
+        self._check_frames = {}
 
     @staticmethod
     def _extract_raw_plans(raw_set: dict) -> List[dict]:
@@ -867,6 +1011,19 @@ class QueryPlanner:
         raw_columns_by_alias = {
             alias: set(cols) for alias, cols in (known_columns or {}).items()
         }
+
+        # The result contract the validator will check the executed result
+        # against: it must agree with the declared shape and name real
+        # columns where it says a label's values come from one. Every problem
+        # is reported at once, like the column resolution below.
+        schema_errors = _result_schema_errors(plan, known_aliases, raw_columns_by_alias)
+        if schema_errors:
+            raise PlanValidationError(
+                "plan.result_schema is not valid:\n"
+                + "\n".join(f"- {e}" for e in schema_errors)
+                + "\n→ declare `result_schema` as `{rows, columns: [{name, dtype, "
+                "values_from, allowed_values}]}` matching `expected_result_type`."
+            )
 
         # Structural per-step checks that must still fail fast: an unknown
         # alias or a malformed correlate/limit/rank `params` shape leaves the
@@ -1122,6 +1279,7 @@ class QueryPlanner:
             "difficulty": plan.difficulty,
             "expected_result_type": plan.expected_result_type,
             "expected_result_description": plan.expected_result_description,
+            "result_schema": plan.result_schema,
         }
 
         if self._is_pandas:
@@ -1294,6 +1452,12 @@ class QueryPlanner:
             "- Use `limit` to cap the number of result rows (`params.n`), "
             "typically right after a `sort` or a `group`+`aggregate` — never "
             "encode a row cap inside another step's `params`.\n"
+            "- A `sort` step's `params.by` lists only the columns the question "
+            "ranks by. Never add a column just to break ties (a name, an id): "
+            "tied rows at a cut are found and every equally correct answer is "
+            "kept, so an invented tie-break only hides that the answer is not "
+            "unique. Add a second column only when the question itself says how "
+            "ties are ordered.\n"
             "- Use `rank` only when the RANK POSITION ITSELF must appear as a "
             "value in the answer (e.g. \"what rank is Brooklyn in complaint "
             "volume\"), materializing it as a new column via `params."
@@ -1303,6 +1467,19 @@ class QueryPlanner:
             "- A `join-correlation` link's `correlated_columns` (see VERIFIED "
             "TABLE RELATIONSHIPS below) names pre-vetted columns to feed "
             "directly into a `correlate` step's `columns` after that join.\n"
+            "- Every `filter` step on ONE table states in `params`: "
+            "`\"condition\"`, the filter as one "
+            + ("pandas boolean expression over the table's alias, e.g. "
+               "`Table_0[\"lad17cd\"].str.startswith(\"E\")`"
+               if self._is_pandas else
+               "SQL WHERE predicate over the table, e.g. `\"lad17cd\" LIKE 'E%'`")
+            + ", and `\"rows_kept\"`: how many of the table's rows remain after it "
+            "(after the earlier filters on the same table too), worked out from "
+            "COLUMN STATISTICS — the value counts and ranges; null only when they "
+            "cannot tell. The condition is run on the real table and compared with "
+            "`rows_kept`: a filter that keeps far more or fewer rows than the step "
+            "means (a code or prefix covering only part of what it names) is sent "
+            "back.\n"
         )
 
         return QueryPlannerPrompt().update(
@@ -1561,7 +1738,22 @@ class QueryPlanner:
             "expected_result_description": str(
                 raw_plan.get("expected_result_description", "")
             ),
+            "result_schema": self._coerce_result_schema(raw_plan.get("result_schema")),
         }
+
+    @staticmethod
+    def _coerce_result_schema(raw: Any) -> ResultSchema:
+        """The plan's declared result schema, or an empty one when it is
+        missing or malformed — ``validate_plan`` then asks for it again
+        rather than letting a broken declaration blow up assembly."""
+        if isinstance(raw, ResultSchema):
+            return raw
+        if not isinstance(raw, dict):
+            return ResultSchema()
+        try:
+            return ResultSchema.model_validate(coerce_to_model(raw, ResultSchema))
+        except (ValidationError, TypeError, ValueError):
+            return ResultSchema()
 
     @staticmethod
     def _coerce_steps(raw_steps: Any, step_model) -> List[Any]:

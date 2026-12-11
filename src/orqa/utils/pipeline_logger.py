@@ -658,7 +658,7 @@ class PipelineLogger:
         ))
 
     # ------------------------------------------------------------------ #
-    # Discovery pipeline — pairwise matching (embedding_discovery.pipeline)#
+    # Discovery pipeline — pairwise matching (discovery.loop)             #
     # ------------------------------------------------------------------ #
 
     def discovery_dataset_start(self, dataset_id: str, n_neighbors: int) -> None:
@@ -666,21 +666,22 @@ class PipelineLogger:
         print(f"\n{_ts()}  {badge}  {BOLD}{dataset_id}{RESET}  {DIM}({n_neighbors} neighbors){RESET}")
 
     def pair_verified(
-        self, q: str, r: str, task: str, cosine_sim: float,
-        macro_avg: float, micro_avg: float,
+        self, q: str, r: str, task: str, score: float,
+        macro_avg: float, micro_avg: float, score_label: str = "cos",
     ) -> None:
         print(_indent(
             f"{GREEN}✔{RESET}  {DIM}{q}{RESET} {BOLD}{task}{RESET} {DIM}{r}{RESET}  "
-            f"{DIM}cos={cosine_sim:.3f} macro={macro_avg:.3f} micro={micro_avg:.3f}{RESET}",
+            f"{DIM}{score_label}={score:.3f} macro={macro_avg:.3f} micro={micro_avg:.3f}{RESET}",
             1,
         ))
 
     def pair_rejected(
-        self, q: str, r: str, cosine_sim: float, macro_avg: float, micro_avg: float,
+        self, q: str, r: str, score: float, macro_avg: float, micro_avg: float,
+        score_label: str = "cos",
     ) -> None:
         print(_indent(
             f"{YELLOW}✖{RESET}  {DIM}{q} ↔ {r}{RESET}  schema gate failed  "
-            f"{DIM}(macro={macro_avg:.3f}, best={micro_avg:.3f}, cos={cosine_sim:.3f}){RESET}",
+            f"{DIM}(macro={macro_avg:.3f}, best={micro_avg:.3f}, {score_label}={score:.3f}){RESET}",
             1,
         ))
 
@@ -692,9 +693,10 @@ class PipelineLogger:
             1,
         ))
 
-    def discovery_budget(self, tokens_left: int, datasets_left: int) -> None:
+    def discovery_budget(self, tokens_left, datasets_left: int) -> None:
+        tokens = "no limit" if tokens_left is None else f"{tokens_left:,}"
         print(_indent(
-            f"{DIM}budget — tokens left: {tokens_left:,}, datasets left: {datasets_left}{RESET}",
+            f"{DIM}budget — tokens left: {tokens}, datasets left: {datasets_left}{RESET}",
             1,
         ))
 

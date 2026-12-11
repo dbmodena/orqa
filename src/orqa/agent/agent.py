@@ -14,6 +14,7 @@ from ..queries.query_execution import QueryExecutor
 from .validators.QueryValidator import QueryValidator, run_in_sandbox
 from orqa.agent.codegen.generator import GenerationCoordinator
 from orqa.agent.planning.alignment import alignment_warning
+from orqa.agent.planning.grain import grain_facts
 from orqa.retrieval.anchors import suggest_retrievable_keywords
 from orqa.retrieval.gate import (
     RetrievalContract,
@@ -125,21 +126,24 @@ JUDGE_MAX_TOKENS = 32000
 # verdicts back to their source — indispensable on the record, but rendering it
 # into the payload sent the judge the same question/code/tables a second time.
 # `client_id` is an opaque internal key the judge has no instruction to read.
-_JUDGE_PAYLOAD_EXCLUDED = ("_original_query", "client_id")
+_JUDGE_PAYLOAD_EXCLUDED = ("_original_query", "client_id", "alternative_results", "result_ties", "sort_keys")
 
 # Minimum rows a prepared table must have for a statement-generation run to
 # proceed. A table that comes out of ``prepare_dataset`` with (nearly) no rows
 # cannot ground question generation, and every query validated against it
 # fails spuriously ("Empty result", "x_train is empty", ...) — fail the
-# entry fast and explicitly instead. Mirrors the candidates_discovery
-# ``min_dataset_height`` config default.
+# entry fast and explicitly instead. Not tied to the candidates_discovery
+# ``min_dataset_height`` (30 since 2026-11-20, the OrQA paper's minimum):
+# this floor applies to every prepared table, discovered or not.
 MIN_PREPARED_ROWS = 10
 
 
 class CandidatesDiscoveryAgent:
-    """Classical (BLEND) discovery agent: proposes union/join/JC tasks for a
-    SINGLE dataset, blind to partner tables — the BLEND index then searches
-    for candidates matching the proposed columns."""
+    """Task proposer: proposes union/join/JC tasks for a SINGLE dataset,
+    blind to partner tables. Used only to seed BLEND searches when
+    ``blend.seed_with_proposer`` is true (off by default: the paper's
+    every-informative-column seeding needs no LLM); the pair selector decides
+    the tasks in every case."""
 
     def __init__(self, config_path: Path):
         self.config_path = config_path
@@ -235,15 +239,15 @@ class PairTaskSelectionAgent:
         r_column_typings: dict,
         r_metadata: dict,
         valentine_matches: list,
-        cosine_sim: float,
         top_n_matches: int = 15,
+        value_evidence: str = "",
     ) -> dict | None:
         try:
             prompt_str = self.prompt.update(
                 self._describe(q_info, q_metadata),
                 self._describe(r_info, r_metadata),
-                cosine_sim,
                 valentine_matches[:top_n_matches],
+                value_evidence,
             )
 
             result, tokens = self._client.complete(
@@ -448,7 +452,11 @@ def _execution_row_count(executed: Optional[dict]) -> Optional[int]:
 def _execute_head(executor: QueryExecutor, query: dict, kind: str, dataframes: dict, rows: int):
     """The first ``rows`` rows of a query's result: what the judge reads and
     the sandbox ships back (a small frame, not the whole result)."""
-    return executor.execute_prepared(query, kind, dataframes).head(rows)
+    frame = executor.execute_prepared(query, kind, dataframes)
+    head = frame.head(rows)
+    # The judge sees only these rows: keep how many the result really has.
+    head.attrs["orqa_total_rows"] = int(len(frame))
+    return head
 
 
 def _execution_frames(aliases: dict, dfs: list, max_rows: Optional[int], executor: QueryExecutor) -> dict:
@@ -949,6 +957,16 @@ class JudgementResponseAgent:
             if k not in _JUDGE_PAYLOAD_EXCLUDED
         }
         single["id"] = 1
+        # The dataframe is the result's first rows only: say how many it has,
+        # so a long result is not judged incomplete for the rows not shown.
+        frame = single.get("dataframe")
+        if isinstance(frame, pd.DataFrame):
+            total = frame.attrs.get("orqa_total_rows", len(frame))
+            single["result_row_count"] = int(total)
+            if total > len(frame):
+                single["dataframe_note"] = (
+                    f"dataframe shows the first {len(frame)} of the result's {total} rows"
+                )
         # Shield the executed result's dataframe before it is embedded (via
         # repr, both below) into the judge payload — an oversized cell (e.g.
         # a full-precision WKT geometry) would otherwise blow up the prompt.
@@ -1454,7 +1472,24 @@ class StatementOrchestrator:
     # Private five-phase core (task 11.3)
     # ------------------------------------------------------------------
 
-    def _run(
+    def _run(self, *args, **kwargs):
+        """One group, start to end (``_run_group``). However it ends, the
+        components that live for the whole run drop the group's tables
+        (``release_group_state``), so they are freed before the next group
+        loads its own."""
+        try:
+            return self._run_group(*args, **kwargs)
+        finally:
+            self.release_group_state()
+
+    def release_group_state(self) -> None:
+        """Forget every reference to the group's tables held by a component
+        that outlives the group (today: the planner's filter-check frames)."""
+        forget = getattr(self._planner, "forget_frames", None)
+        if callable(forget):
+            forget()
+
+    def _run_group(
         self,
         mode: Optional[str],
         dataset_paths,
@@ -2963,6 +2998,10 @@ class StatementOrchestrator:
                 "metadata": table_metadata or {},
                 "columns": columns_by_alias,
                 "facts": table_facts or {},
+                # What one row of each table is NOT: identifiers that repeat
+                # across rows, so a count of rows is not a count of them
+                # (checked against each count's declared `counts`).
+                "grain": grain_facts(stats),
             },
         }
         return (
@@ -3171,15 +3210,24 @@ class StatementOrchestrator:
                 e for e in (val_errors or [])
                 if isinstance(e, str) and "Dropped query" in e
             ]
+            # Queries dropped without correction (a result with too many
+            # equally valid answers) carry their own status and error.
+            terminal_drops = {
+                str(e.get("query_id")): e for e in (val_errors or [])
+                if isinstance(e, dict) and e.get("terminal_status")
+            }
             for q in queries_before_validation:
                 if _failure_key(q) not in surviving_keys:
+                    terminal = terminal_drops.get(str(q.get("id")))
+                    status = terminal["terminal_status"] if terminal else "validation_failed"
                     drop_error = (
-                        "\n".join(drop_messages)
+                        (terminal or {}).get("error")
+                        or "\n".join(drop_messages)
                         or "Dropped during static validation (no specific error captured)."
                     )
-                    _record_failure(q, "validation_failed", drop_error)
+                    _record_failure(q, status, drop_error)
                     _record_event(
-                        q, iteration, "validation", "validation_failed", drop_error
+                        q, iteration, "validation", status, drop_error
                     )
 
             if not pending_queries:

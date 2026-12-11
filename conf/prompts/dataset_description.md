@@ -12,7 +12,7 @@ Column Details:
 {column_details}
 
 ---
-Sample Data (random 5 rows):
+Sample Data (random rows):
 {sample_data}
 
 ---

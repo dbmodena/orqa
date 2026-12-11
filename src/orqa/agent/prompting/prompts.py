@@ -233,8 +233,10 @@ class PairTaskSelectionPrompt(Prompt):
     """Prompt for selecting discovery operations on one concrete (Q, R) pair.
 
     Static instructions live at the top of the markdown; the per-pair payload
-    (both dataset descriptions, cosine similarity, schema matches) is
-    interpolated at the bottom so the shared prefix stays cacheable.
+    (both dataset descriptions, schema matches) is interpolated at the bottom
+    so the shared prefix stays cacheable. The nominator and its score are not
+    shown: the selector judges every pair from the same evidence whichever
+    method nominated it.
     """
 
     _prompt_path = PROMPT_PATH.joinpath("select_pair_tasks.md")
@@ -243,9 +245,12 @@ class PairTaskSelectionPrompt(Prompt):
         self,
         q_description: str,
         r_description: str,
-        cosine_similarity: float,
         schema_matches: list,
+        value_evidence: str = "",
     ) -> str:
+        """``value_evidence``: the shared-values block
+        (``discovery.evidence.render_value_evidence``), appended to the
+        relation evidence; empty: the prompt is exactly as before."""
         matches_block = (
             "\n".join(
                 f"  {q_col} <-> {r_col} ({score:.3f})"
@@ -256,8 +261,8 @@ class PairTaskSelectionPrompt(Prompt):
         return self._update(
             q_dataset_description=q_description,
             r_dataset_description=r_description,
-            cosine_similarity=f"{cosine_similarity:.3f}",
             schema_matches=matches_block,
+            value_evidence=value_evidence or "",
         )
 
 
@@ -555,6 +560,31 @@ def _render_plan_steps(plan: QueryPlan) -> str:
     expected_desc = getattr(plan, "expected_result_description", "") or ""
     if expected_desc:
         lines.append(f"Expected result: {expected_desc}")
+    # The exact result the validator checks the executed result against:
+    # row count, column names, dtypes, label sources, no missing values.
+    schema = getattr(plan, "result_schema", None)
+    columns = list(getattr(schema, "columns", None) or [])
+    if columns:
+        rows = schema.rows
+        lines.append(
+            "Result schema (ENFORCED — the executed result must match it): "
+            + (f"exactly {rows} row(s)" if rows is not None else "one row per group (count from the data)")
+            + "; no missing value in any cell — and no invented one: never fill a cell "
+            "with 0, \"\" or a placeholder when the value does not exist for that row "
+            "(0 only where the quantity exists and is zero)."
+        )
+        single = expected_type in ("number", "text", "boolean")
+        for col in columns:
+            source = f", values from {col.values_from}" if col.values_from else ""
+            allowed = f", one of {col.allowed_values}" if col.allowed_values else ""
+            counted = f", counts {col.counts} (one per counted item)" if getattr(col, "counts", None) else ""
+            shown = "the single value" if single else f"column `{col.name}`"
+            lines.append(f"   - {shown}: {col.dtype}{source}{allowed}{counted}")
+        if not single:
+            lines.append(
+                "   The final result has exactly these columns under these names "
+                "(rename or reset_index at the end)."
+            )
     lines.append("Steps:")
     for step in plan.steps:
         lines.append(f"{step.order}. [{step.op}] {step.description}")

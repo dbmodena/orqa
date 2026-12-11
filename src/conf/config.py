@@ -88,6 +88,8 @@ class Indexing:
 
     index_folder_path: Path
     index_database_path: Path
+    # Unused since the index is built by DuckDB in one process (see
+    # orqa.blend_index); its parallelism is blend.duckdb_threads.
     max_process_workers: int
 
     verbose: bool
@@ -96,12 +98,52 @@ class Indexing:
 @dataclass
 class BLENDOpts:
     """
-    Configuration class for BLEND (classical pipeline).
+    Configuration class for BLEND (classical pipeline). See orqa.blend_index.
     """
 
     clean_args: dict
-    xash_size: Literal[64, 128, 256, 512]
+    # Bits of the XASH super key used by multi-column join; -1 drops the
+    # super key (and multi-column join). BLEND stores it in 16 bytes, so 256
+    # and 512 are not supported.
+    xash_size: Literal[-1, 64, 128]
     max_cell_length: int
+    # DuckDB, for building and searching the index: memory it may use before
+    # spilling to disk, threads, and where it spills (None: <index folder>/
+    # duckdb_tmp). Peak memory of a build follows memory_limit, not the size
+    # of the tables.
+    duckdb_memory_limit: str = "8GB"
+    duckdb_threads: int = 4
+    duckdb_temp_directory: Optional[str] = None
+    # ART index on cell_value, as BLEND builds it. Off by default: DuckDB
+    # builds it in memory (on ~300M cells it did not fit in 8 GB), it roughly
+    # doubles the index on disk, and on a 95M-cell index it only sped up
+    # lookups of a handful of values (searches with hundreds of values or
+    # more scanned at the same speed with or without it).
+    create_value_index: bool = False
+    # Partner nomination seeds (orqa.discovery.nominators.BlendNominator), as
+    # in the OrQA paper: every column of the query table with at least
+    # seed_min_distinct distinct values and at most seed_max_null_share
+    # missing, minus row-number columns, each searched with BLEND's join
+    # search. seed_with_proposer: let the task-proposer agent pick the join
+    # columns instead (one LLM call per table; fewer searches); off so that
+    # no LLM acts before nomination.
+    seed_min_distinct: int = 10
+    seed_max_null_share: float = 0.8
+    seed_with_proposer: bool = False
+    # True: the OrQA paper's search. Each seed column's join search returns
+    # candidates_discovery.top_k_results_per_task tables and every one of
+    # them is a partner (no cut at top_k_neighbors), scored by the most
+    # distinct values it shares with a seed column. No union search.
+    # False: one union search is added, the rankings are fused by reciprocal
+    # rank and cut at top_k_neighbors, the same fan-out as the semantic method.
+    paper_search: bool = True
+    # "cell": BLEND's own index, one row per cell. "value": one row per
+    # distinct token of each column with its row count (orqa.value_index),
+    # ~6% of the cells; its join search returns exactly the cell index's.
+    index_format: Literal["cell", "value"] = "cell"
+    # Row-number columns take no place in the join search on the partner
+    # side either (value index only: the flag is computed at build).
+    exclude_row_number_partners: bool = False
 
 
 @dataclass
@@ -109,15 +151,16 @@ class CandidatesDiscovery:
     """
     Configuration class for the Candidates Discovery stage.
 
-    Two alternative pipelines share this config:
+    One loop for both methods (``orqa.discovery.loop``); ``method`` only
+    picks how partner tables are nominated:
 
-    - classical (step ``candidates-discovery``): an agent proposes tasks per
-      dataset, the BLEND index searches candidates, SLOTH + Valentine verify
-      them after the fact.
-    - semantic (step ``candidates-discovery-semantic``): datasets are embedded
-      from their metadata; an HNSW index nominates neighbor pairs, Valentine
-      gates each pair before an agent selects the tasks, and join-correlation
-      tasks are verified with an actual join + correlation computation.
+    - blend: value overlap in the BLEND index, seeded with every informative
+      column (``blend.seed_*``);
+    - semantic: metadata embeddings clustered, cluster-mates by cosine.
+
+    Then, for both: Valentine gates each pair before the pair-selector agent
+    picks the tasks and columns, and join-correlation tasks are verified with
+    an actual join + correlation computation.
     """
 
     # We store also the seed datasets initially sampled
@@ -138,7 +181,8 @@ class CandidatesDiscovery:
     n_random_dataset_seeds: int
 
     # Many datasets have just 1 or very few rows
-    # and usually are not very interesting
+    # and usually are not very interesting. A query table or partner with
+    # fewer rows is skipped, for every method (the OrQA paper: 30)
     min_dataset_height: int
 
     # Column-count ceiling for a table to be usable at all. A table with
@@ -169,23 +213,18 @@ class CandidatesDiscovery:
 
     sm_micro_avg_threshold: float
 
-    # Which discovery pipeline this workflow uses: "blend" (classical
-    # BLEND+SLOTH) or "semantic" (embeddings+HNSW+Valentine). Decides both
-    # which implementation the candidates-discovery step runs and which
-    # artifact lineage every step reads/writes (semantic artifacts carry a
-    # _semantic suffix so the two methods never share state).
+    # How partner tables are nominated: "blend" (value overlap in the BLEND
+    # index) or "semantic" (metadata embeddings). Also decides which artifact
+    # lineage every step reads/writes (semantic artifacts carry a _semantic
+    # suffix so the two methods never share state).
     method: Literal["blend", "semantic"] = "blend"
 
-    # ── Classical (BLEND) pipeline ─────────────────────────────────────
-    # Candidates per task, i.e. how many results we'll fetch with BLEND
+    # ── BLEND nomination ───────────────────────────────────────────────
+    # K for BLEND: the tables each seed column's search returns (one place
+    # per table; the query table and ineligible tables take none). With
+    # blend.paper_search every hit is a partner; without, the searches'
+    # rankings are fused and cut at top_k_neighbors.
     top_k_results_per_task: int = 10
-
-    # Hash size for the QCR schema used by BLEND
-    qcr_hash_size: int = 128
-
-    # SLOTH overlap gate for the random walks (classical edges only; edges
-    # from the semantic pipeline carry no overlap_ratio and pass the clause)
-    overlap_ratio_threshold: float = 50.0
 
     # ── Semantic (embeddings) pipeline ─────────────────────────────────
     # Derived paths (set by load_config)
@@ -214,15 +253,21 @@ class CandidatesDiscovery:
     # clusters are randomly subsampled (seeded) down to this size.
     max_cluster_size: int = 60
 
-    # Per-dataset fan-out: at most this many cluster-mates (highest cosine
-    # similarity first, above the threshold) are tried per BFS visit.
+    # K for semantic: at most this many nominated partners (best first;
+    # cluster-mates above the cosine threshold) are tried per query table.
+    # BLEND with blend.paper_search ignores it (every hit counts; its K is
+    # top_k_results_per_task, per seed column).
     top_k_neighbors: int = 10
     cosine_similarity_threshold: float = 0.35
 
-    # Join-correlation verification
+    # Join-correlation verification (both pipelines)
     correlation_threshold: float = 0.5
     correlation_method: str = "pearson"
     min_joined_rows_for_correlation: int = 10
+    # A join-correlation at or above this |r| is dropped: the same measure in
+    # another copy, release or unit of the table (a foregone answer). None
+    # keeps them.
+    max_correlation: Optional[float] = 0.999
 
     # Embedding computation. Each table's metadata text is fitted to the
     # embedding model's own per-input token limit (see
@@ -235,17 +280,83 @@ class CandidatesDiscovery:
     embedding_model: Optional[str] = None
     embedding_url: Optional[str] = None
 
-    # Valentine matcher used for the pair schema gate
+    # Valentine matcher used for the pair schema gate (both pipelines)
     sm_matcher: str = "coma"
     sm_matcher_kwargs: dict = field(
         default_factory=lambda: {"use_instances": False}
     )
 
-    # Discovery budgets (formerly hardcoded in the pipeline)
-    tokens_budget: int = 1_000_000
+    # Discovery budgets (formerly hardcoded in the pipeline). tokens_budget
+    # None: no token limit (a dedicated endpoint, not paid by token).
+    tokens_budget: Optional[int] = 1_000_000
     max_datasets_to_process: int = 100
 
     verbose: bool = field(default=False)
+
+    # Evaluation logs (jsonlines; set by load_config, None = not written).
+    # nominations: one line per query table visited, its partners with the
+    # nominator's score and rank (BLEND: also every seed column's hits).
+    # pair_outcomes: one line per nominated pair, the step it ended at (gate,
+    # selector, checks) with what was proposed and stored. Together they give
+    # every smaller K from one run. pair_scores: the Scorer's verdict per
+    # pair (when `scorer` is on). load_estimates: memory_guard's peak load
+    # estimate per table, cached for the pair memory rule.
+    nominations_path: Optional[Path] = None
+    pair_outcomes_path: Optional[Path] = None
+    pair_scores_path: Optional[Path] = None
+    load_estimates_path: Optional[Path] = None
+
+    # ── The new discovery phase (blend_revival.md section 4). Every default
+    # is today's behaviour; the workflow yamls switch them on. ────────────
+    # Semantic nomination by exact cosine search over every eligible table
+    # instead of cluster-mates (the cluster map is still written).
+    exact_neighbors: bool = False
+    # Replace the header schema gate by the evidence filter: a pair is
+    # dropped only when no column pair shares a value AND COMA's best match
+    # is below the gate's threshold (logged as `no_evidence`).
+    evidence_filter: bool = False
+    # Column pairs sharing values shown to the pair selector (0: no block).
+    value_evidence_pairs: int = 0
+    # Execute join claims: >= min_joined_rows_for_correlation joined rows on
+    # BLEND tokens, and the fan-out ratio (max_join_fanout) when set.
+    execute_joins: bool = False
+    # Check union claims: >= 2 aligned columns covering >= union_min_coverage
+    # of the wider table, compatible kinds after casts, not a copy (>=
+    # union_copy_share of the smaller table's rows already in the other).
+    check_unions: bool = False
+    union_min_coverage: float = 0.5
+    union_copy_share: float = 0.95
+    # Walks treat every stored edge as verified: no COMA threshold, no weight.
+    walk_on_verified_edges: bool = False
+    # Pair memory rule: a partner is a candidate only when both tables'
+    # estimated peak loads (memory_guard) sum to at most this many GB.
+    max_pair_load_gb: Optional[float] = None
+    # Fan-out ratio F = sum(a*b) / sum(max(a, b)) over shared key values; a
+    # join or join-correlation claim is kept at F <= max_join_fanout, and
+    # join-correlations join on BLEND tokens like the join check. None: the
+    # 5M-row cap on join-correlations, raw keys, as before.
+    max_join_fanout: Optional[float] = None
+    # Fixed query tables: this many query tables, drawn once from the
+    # eligible tables (the same for every method), no frontier expansion.
+    # None: the breadth-first frontier from n_random_dataset_seeds.
+    query_tables: Optional[int] = None
+    # Pairs of one query table judged concurrently (LLM calls in flight).
+    # Outputs are written in rank order whatever the number.
+    pair_workers: int = 1
+    # The OrQA paper's Scorer as a second judge on every nominated pair
+    # (after eligibility and the pair memory rule, before any gate): a debate
+    # of scorer_solvers agents over scorer_rounds rounds, final score = most
+    # common last answer, kept at >= scorer_threshold.
+    scorer: bool = False
+    scorer_solvers: int = 3
+    scorer_rounds: int = 2
+    scorer_min_score: int = 0
+    scorer_max_score: int = 10
+    scorer_threshold: int = 8
+    scorer_notes_chars: int = 500
+    scorer_sample_rows: int = 5
+    scorer_max_columns: int = 20
+    scorer_max_tokens: int = 400
 
 
 
@@ -852,6 +963,12 @@ class OrQAConfig:
     # "datasets" folder (see downloaded_datasets_path).
     table_dir: str = "datasets"
 
+    # Size rule (top-level `max_table_load_gb`, default 16; null: no limit):
+    # a table whose estimated load peak is over this many GB is left out of
+    # discovery and generation, and a single-table slot it held is refilled
+    # (orqa/utils/memory_guard.py, TableSizes). The same for every portal.
+    max_table_load_gb: Optional[float] = 16.0
+
     filter_filenames_patterns: tuple[str, ...] = ()
     filter_column_patterns: tuple[str, ...] = ()
     # Default probing set for _select_best_separator (cleaning.py) — handles
@@ -986,6 +1103,8 @@ def load_config(yaml_path: Path, data_path: Path) -> OrQAConfig:
     # writes; set it when the run should read a differently-named,
     # separately prepared table folder such as "cleaned_datasets".
     table_dir = str(parsed.get("table_dir") or "datasets")
+    max_table_load_gb = parsed.get("max_table_load_gb", 16.0)
+    max_table_load_gb = None if max_table_load_gb is None else float(max_table_load_gb)
 
     # we will use a unique seed for random operations
     seed = int(parsed["seed"])
@@ -1000,7 +1119,6 @@ def load_config(yaml_path: Path, data_path: Path) -> OrQAConfig:
     crawling_task = parsed["tasks"]["crawling"]
 
     # candidates discovery thresholds
-    # overlap_ratio_threshold = parsed["tasks"]["candidates_discovery"]["overlap_ratio_threshold"]
     # sm_macro_avg_threshold = parsed["tasks"]["candidates_discovery"]["sm_macro_avg_threshold"]
     # sm_micro_avg_threshold = parsed["tasks"]["candidates_discovery"]["sm_micro_avg_threshold"]
 
@@ -1061,6 +1179,12 @@ def load_config(yaml_path: Path, data_path: Path) -> OrQAConfig:
     # keeps a fully separate artifact lineage (…_semantic files) so the two
     # methods never resume from or overwrite each other's state.
     discovery_method = candidates_discovery_task.get("method", "blend")
+    # `src/main.py --discovery-method` overrides the yaml (both methods run
+    # from one workflow file).
+    override = os.environ.get("ORQA_DISCOVERY_METHOD", "").strip()
+    if override:
+        discovery_method = override
+        candidates_discovery_task = {**candidates_discovery_task, "method": override}
     if discovery_method not in ("blend", "semantic"):
         raise ValueError(
             f"tasks.candidates_discovery.method must be 'blend' or "
@@ -1086,6 +1210,10 @@ def load_config(yaml_path: Path, data_path: Path) -> OrQAConfig:
         tasks_results_path,
         final_candidates_path,
         matches_graph_path=matches_graph_path,
+        nominations_path=cand_disc_directory / f"nominations{sfx}.json",
+        pair_outcomes_path=cand_disc_directory / f"pair_outcomes{sfx}.json",
+        pair_scores_path=cand_disc_directory / f"pair_scores{sfx}.json",
+        load_estimates_path=cand_disc_directory / "load_estimates.json",
         embeddings_cache_path=cand_disc_directory / "embeddings.npz",
         clusters_path=cand_disc_directory / "clusters.json",
         **candidates_discovery_task,
@@ -1216,6 +1344,7 @@ def load_config(yaml_path: Path, data_path: Path) -> OrQAConfig:
         write_path=write_path,
         datasets_format=crawling.download_format,
         table_dir=table_dir,
+        max_table_load_gb=max_table_load_gb,
         run_log=_load_run_log_config(parsed.get("logging"), write_path),
     )
 

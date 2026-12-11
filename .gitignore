@@ -73,3 +73,11 @@ tests
 legacy
 src/orqa.egg-info
 tests
+blend_revival.md
+alternative_golds.md
+novelty.md
+research_notes/
+reports/
+
+# Match-rating platform for the discovery comparison (local only)
+src/match_rating/
